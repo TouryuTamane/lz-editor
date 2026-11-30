@@ -61,6 +61,14 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Slim VZ-navy top menu bar (`ファイル` / `編集` / `ツール` / `About`) designed never to steal focus from VZ keybindings, providing Save As, Close Buffer, Undo/Redo history, Cut/Copy/Paste clipboard integration, and an About dialog. The OS window title bar updates live with the current filename, dirty state (`*`), or active 2-pane filer directory.
 - **VZ-Style Search & Replace with Live Highlights / VZ 風 検索・置換＆ハイライト表示 (v0.3.0)**  
   Press `Ctrl+Q`→`F` (or `Ctrl+F`) to open the bottom search bar with incremental search, case-sensitivity toggle (`Aa`), and live editor match highlights (plus scrollbar hit ticks). Press `Enter` to find next, `Ctrl+L` (`Ctrl+Shift+L`) for continuous search even after closing the bar, and `Ctrl+Q`→`A` (or `Ctrl+H`) to expand the replace row for one-by-one replace (`Enter`) or atomic Replace All (`Ctrl+Enter`, revertible via Undo). Includes native GNOME Wayland Adwaita CSD window title rendering with live filename and dirty (`*`) indicators.
+- **PC-98 Settings Dialog, `config.toml` Persistence & 80×24 Grid Auto-Sizing / PC-98 風環境設定・`config.toml` 永続化＆80×24 グリッド自動サイズ計算 (v0.4.0)**  
+  Configure base font size, initial text grid columns/rows (default `80×24`), word wrap, and whitespace/newline markers from the PC-98-styled Settings dialog (`ツール` → `環境設定...`), automatically saved to `~/.config/lz-editor/config.toml`. The initial window size is calculated accurately from the configured character grid so `80×24` fits cleanly at any font size.
+- **Newline / Full-Width Space / Tab Visualization & Word Wrap / 改行記号・全角スペース可視化＆右端折り返し表示 (v0.4.0)**  
+  Toggle right-edge word wrap (`右端折り返し表示`), newline symbols (`↵`), and whitespace markers (full-width space `□` / tab `›`) from the menu or settings, with wrap-aware cursor movement, `Home`/`End`, search highlighting, and Fcitx5 IME cursor tracking.
+- **Yellow-Highlight Range Selection (`Shift + Cursor`) / `Shift + カーソル` による黄色ハイライト範囲選択 (v0.4.0)**  
+  Hold `Shift` with arrow keys (`←`/`→`/`↑`/`↓`), `Home`/`End`, `PageUp`/`PageDown`, `Ctrl+Shift+←/→` (word selection), or `Shift+Click` to select text with a high-contrast PC-98 bright yellow background (`#E6D228`) and dark navy text. Supports copy (`Ctrl+C`), cut (`Ctrl+X`), delete (`BackSpace`/`Delete`), and overwrite typing in a single atomic Undo step—while preserving VZ `Ctrl+X` downward movement when nothing is selected.
+- **Unsaved Quit Confirmation & Wayland Dark Theme Sync / 未保存終了確認モーダル＆Wayland ダークテーマ枠の強制同期 (v0.4.0)**  
+  Closing the window or quitting with unsaved changes opens a PC-98 confirmation modal listing all modified buffers (`[Y]` Save all & quit / `[N]` Quit without saving / `[ESC]` Cancel), and `Ctrl+K+Q` prompts before closing a dirty buffer. Automatically synchronizes the OS window decoration / titlebar to dark theme on Wayland & GNOME so the frame blends seamlessly with the deep navy canvas.
 
 ---
 
@@ -70,7 +78,10 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 
 | Key / キー | Action (EN) | 機能 (JA) |
 | :--- | :--- | :--- |
-| `Ctrl+E` / `S` / `D` / `X` | Diamond cursor Up / Left / Right / Down | ダイヤモンドカーソル移動（ビュー時は上下スクロール） |
+| `Ctrl+E` / `S` / `D` / `X` | Diamond cursor Up / Left / Right / Down (`Ctrl+X` cuts when selected) | ダイヤモンドカーソル移動（ビュー時は上下スクロール、選択中は `Ctrl+X` で切取） |
+| `Shift` + `←`/`→`/`↑`/`↓` / `Home` / `End` / `PgUp` / `PgDn` | Extend/shrink range selection (yellow highlight) | 範囲選択の拡張・縮小（黄色ハイライト表示） |
+| `Ctrl+Shift+←` / `→` | Extend range selection by word | 単語単位の範囲選択 |
+| `Ctrl+C` / `Ctrl+X` | Copy / Cut active selection | 選択範囲のコピー / 切り取り |
 | `Ctrl+A` / `F7` / `F8` | Move word Left / Right (JP & ASCII aware) | 単語単位の左・右移動（日本語・英数対応） |
 | `Ctrl+Q+S` / `Ctrl+Q+D` | Line start / Line end (`Home` / `End`) | 行頭・行末移動（`Home` / `End` も可） |
 | `Ctrl+Q+R` / `Ctrl+Q+C` | Document top / bottom | ファイル先頭・末尾移動 |
@@ -78,13 +89,14 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl+L` (`Ctrl+Shift+L`) | Repeat search next (previous) | 連続検索（次を検索 / 前を検索） |
 | `Ctrl+Q+A` / `Ctrl+H` | Open search & replace bar (1-by-1 / Replace All) | 検索・置換バー表示（1件置換・全置換） |
 | `Ctrl+Y` | Delete current line | 現在行の削除 |
-| `Ctrl+G` / `Delete` | Delete character at cursor | カーソル位置の1文字削除 |
-| `BackSpace` | Delete previous character | 前1文字削除 |
+| `Ctrl+G` / `Delete` | Delete character at cursor (or active selection) | カーソル位置の1文字削除（選択中は範囲削除） |
+| `BackSpace` | Delete previous character (or active selection) | 前1文字削除（選択中は範囲削除） |
 | `Ctrl+W` (`Ctrl+Shift+W`) | Switch next (previous) buffer | 複数バッファ（裏画面）切替 |
 | `Ctrl+P` / `Ctrl+K+V` / `Alt+P` | Toggle Markdown Edit / View mode | Markdown 編集 / ビュー（プレビュー）切替 |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset | フォントサイズ拡大・縮小・リセット |
 | `Ctrl+K+D` / `F10` | Save / Save As dialog | 上書き保存 / 名前を付けて保存 |
-| `ESC` / `Ctrl+K+Q` / `F9` | Switch to 2-Pane Filer (closes search bar first) | 2画面ファイラーへ切替（検索バー表示中は閉じる） |
+| `Ctrl+K+Q` | Close current buffer (with unsaved confirmation) | 現在のバッファを閉じる（未保存時は確認） |
+| `ESC` / `F9` | Switch to 2-Pane Filer (closes search bar first) | 2画面ファイラーへ切替（検索バー表示中は閉じる） |
 | `F1` | Toggle keybinding help | キーバインドヘルプ表示 |
 | `F2` / `F3` | New buffer / Open file dialog | 新規バッファ / ファイルを開く |
 
@@ -174,13 +186,23 @@ cp target/release/lz ./lz
 
 ---
 
-## Roadmap / ロードマップ
+## Roadmap / TODO
 
-- [x] **Phase 1 (v0.1.0)**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
-- [x] **Phase 2 (v0.1.1)**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
+### Completed / 実装済み（〜 v0.4.0）
+
+- [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
+- [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
 - [x] **v0.2.0**: Real-time font size scaling (`Ctrl++`/`-`/`0`), Markdown Edit/View mode (`Ctrl+P` / `Ctrl+K+V` / `Alt+P`), VZ-safe GUI menu bar, Undo/Redo, clipboard operations, dynamic OS window title bar
 - [x] **v0.3.0**: VZ-style search & replace bar (`Ctrl+Q+F` / `Ctrl+F`, `Ctrl+L`, `Ctrl+Q+A` / `Ctrl+H`) with live editor highlights, 1-by-1 replace, atomic Replace All, and native GNOME Wayland Adwaita CSD window title rendering
-- [ ] **Phase 3 (Planned)**: Shift_JIS / EUC-JP encoding detection & conversion, customizable config file
+- [x] **v0.4.0**: PC-98 Settings dialog & `~/.config/lz-editor/config.toml` persistence, `80×24` text-grid window auto-sizing, newline (`↵`) / full-width space (`□`) / tab (`›`) markers & right-edge word wrap, `Shift + Cursor` range selection with PC-98 bright yellow highlight, unsaved-changes quit/close confirmation modal, and forced Wayland dark window-frame theme sync
+
+### Planned / 今後の予定
+
+- [ ] **タブ切り替えによる複数バッファの視覚表示** — Visual multi-buffer tab bar with clickable tab switching and dirty indicators
+- [ ] **正規表現検索・一括置換の強化** — Regex search & capture-group Replace All support
+- [ ] **外部フォント `.ttf` / `.otf` の任意指定** — Custom external `.ttf` / `.otf` font path selection in Settings & `config.toml`
+- [ ] **簡易キーボードマクロ記録・再生** — Simple keyboard macro recording & playback
+- [ ] **Shift_JIS / EUC-JP 文字コード自動判別・変換** — Legacy Japanese encoding detection and conversion
 
 ---
 

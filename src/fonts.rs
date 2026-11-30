@@ -27,8 +27,8 @@ fn query_fc_match(pattern: &str) -> Option<FontCandidate> {
     Some(FontCandidate { path, index })
 }
 
-/// Load a system Japanese monospace font into egui's font definitions to prevent tofu (missing glyphs).
-pub fn configure_japanese_fonts(ctx: &egui::Context) -> Option<String> {
+/// Build egui `FontDefinitions` with a system Japanese monospace font to prevent tofu (missing glyphs).
+pub fn build_japanese_fonts() -> (FontDefinitions, Option<String>) {
     let mut fonts = FontDefinitions::default();
     let mut loaded_names: Vec<String> = Vec::new();
     let mut seen_keys: Vec<(String, u32)> = Vec::new();
@@ -130,6 +130,13 @@ pub fn configure_japanese_fonts(ctx: &egui::Context) -> Option<String> {
             .insert(pos, name.clone());
     }
 
+    (fonts, primary_loaded_path)
+}
+
+/// Load a system Japanese monospace font into egui's font definitions to prevent tofu (missing glyphs).
+#[allow(dead_code)]
+pub fn configure_japanese_fonts(ctx: &egui::Context) -> Option<String> {
+    let (fonts, primary_loaded_path) = build_japanese_fonts();
     ctx.set_fonts(fonts);
     primary_loaded_path
 }

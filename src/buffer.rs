@@ -62,6 +62,73 @@ pub fn expand_tabs_for_display(s: &str) -> String {
     out
 }
 
+/// A single wrapped visual slice of a logical text line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapSegment {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+/// Split a logical line into visual segments that fit within `max_cols` half-width columns.
+/// Full-width characters (width 2) and tabs (width 4) never split mid-character.
+pub fn wrap_line_segments(line: &str, max_cols: usize) -> Vec<WrapSegment> {
+    let max_cols = max_cols.max(4);
+    if line.is_empty() {
+        return vec![WrapSegment {
+            start_byte: 0,
+            end_byte: 0,
+            start_char: 0,
+            end_char: 0,
+        }];
+    }
+
+    let mut segments = Vec::new();
+    let mut seg_start_byte = 0usize;
+    let mut seg_start_char = 0usize;
+    let mut col_acc = 0usize;
+    let mut total_chars = 0usize;
+
+    for (char_idx, (byte_idx, ch)) in line.char_indices().enumerate() {
+        let cw = char_display_width(ch);
+        if col_acc > 0 && col_acc + cw > max_cols {
+            segments.push(WrapSegment {
+                start_byte: seg_start_byte,
+                end_byte: byte_idx,
+                start_char: seg_start_char,
+                end_char: char_idx,
+            });
+            seg_start_byte = byte_idx;
+            seg_start_char = char_idx;
+            col_acc = cw;
+        } else {
+            col_acc += cw;
+        }
+        total_chars = char_idx + 1;
+    }
+
+    segments.push(WrapSegment {
+        start_byte: seg_start_byte,
+        end_byte: line.len(),
+        start_char: seg_start_char,
+        end_char: total_chars,
+    });
+    segments
+}
+
+/// Given the wrapped segments of a logical line and a character column `cursor_col`,
+/// return `(segment_index, char_offset_within_segment)`.
+pub fn locate_cursor_in_wrapped_line(segments: &[WrapSegment], cursor_col: usize) -> (usize, usize) {
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx == last_idx || cursor_col < seg.end_char {
+            return (idx, cursor_col.saturating_sub(seg.start_char));
+        }
+    }
+    (0, 0)
+}
+
 const MAX_UNDO_HISTORY: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -78,6 +145,8 @@ pub struct TextBuffer {
     pub cursor_line: usize,
     /// 0-indexed character column within `lines[cursor_line]`
     pub cursor_col: usize,
+    /// Selection anchor `(line, char_col)` when text range selection is active
+    pub selection_anchor: Option<(usize, usize)>,
     /// Remembered visual column for vertical diamond movement (Ctrl+E / Ctrl+X)
     preferred_visual_col: Option<usize>,
     pub file_path: Option<PathBuf>,
@@ -102,6 +171,7 @@ impl TextBuffer {
             lines: vec![String::new()],
             cursor_line: 0,
             cursor_col: 0,
+            selection_anchor: None,
             preferred_visual_col: None,
             file_path: None,
             dirty: false,
@@ -125,6 +195,7 @@ impl TextBuffer {
             lines,
             cursor_line: 0,
             cursor_col: 0,
+            selection_anchor: None,
             preferred_visual_col: None,
             file_path: Some(path.to_path_buf()),
             dirty: false,
@@ -247,6 +318,147 @@ impl TextBuffer {
         self.cursor_col = self.char_col_for_visual_col(self.cursor_line, target_vcol);
     }
 
+    fn visual_col_in_segment(line: &str, seg: WrapSegment, char_col: usize) -> usize {
+        let rel_chars = char_col.saturating_sub(seg.start_char);
+        line[seg.start_byte..seg.end_byte]
+            .chars()
+            .take(rel_chars)
+            .map(char_display_width)
+            .sum()
+    }
+
+    fn char_col_for_visual_col_in_segment(
+        line: &str,
+        seg: WrapSegment,
+        is_last_seg: bool,
+        target_visual: usize,
+    ) -> usize {
+        let seg_str = &line[seg.start_byte..seg.end_byte];
+        let seg_chars = seg.end_char.saturating_sub(seg.start_char);
+        // For non-last wrapped segments, clamp strictly before `end_char` so cursor stays
+        // visibly on this wrapped row instead of snapping to offset 0 of the next segment.
+        let max_rel = if is_last_seg {
+            seg_chars
+        } else {
+            seg_chars.saturating_sub(1)
+        };
+
+        let mut width = 0usize;
+        for (i, c) in seg_str.chars().enumerate() {
+            let cw = char_display_width(c);
+            if width + cw > target_visual {
+                let picked = if target_visual.saturating_sub(width)
+                    >= (width + cw).saturating_sub(target_visual)
+                {
+                    i + 1
+                } else {
+                    i
+                };
+                return seg.start_char + picked.min(max_rel);
+            }
+            width += cw;
+        }
+        seg.start_char + max_rel
+    }
+
+    pub fn move_up_wrapped(&mut self, wrap_cols: usize) {
+        let cur_line = &self.lines[self.cursor_line];
+        let segments = wrap_line_segments(cur_line, wrap_cols);
+        let (seg_idx, _) = locate_cursor_in_wrapped_line(&segments, self.cursor_col);
+        let target_vcol = self.preferred_visual_col.unwrap_or_else(|| {
+            Self::visual_col_in_segment(cur_line, segments[seg_idx], self.cursor_col)
+        });
+        self.preferred_visual_col = Some(target_vcol);
+
+        if seg_idx > 0 {
+            let prev_seg = segments[seg_idx - 1];
+            self.cursor_col =
+                Self::char_col_for_visual_col_in_segment(cur_line, prev_seg, false, target_vcol);
+        } else if self.cursor_line > 0 {
+            self.cursor_line -= 1;
+            let prev_line = &self.lines[self.cursor_line];
+            let prev_segs = wrap_line_segments(prev_line, wrap_cols);
+            let last_seg = *prev_segs.last().unwrap();
+            self.cursor_col =
+                Self::char_col_for_visual_col_in_segment(prev_line, last_seg, true, target_vcol);
+        }
+    }
+
+    pub fn move_down_wrapped(&mut self, wrap_cols: usize) {
+        let cur_line = &self.lines[self.cursor_line];
+        let segments = wrap_line_segments(cur_line, wrap_cols);
+        let (seg_idx, _) = locate_cursor_in_wrapped_line(&segments, self.cursor_col);
+        let target_vcol = self.preferred_visual_col.unwrap_or_else(|| {
+            Self::visual_col_in_segment(cur_line, segments[seg_idx], self.cursor_col)
+        });
+        self.preferred_visual_col = Some(target_vcol);
+
+        if seg_idx + 1 < segments.len() {
+            let next_idx = seg_idx + 1;
+            let next_seg = segments[next_idx];
+            let is_last = next_idx + 1 == segments.len();
+            self.cursor_col =
+                Self::char_col_for_visual_col_in_segment(cur_line, next_seg, is_last, target_vcol);
+        } else if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
+            let next_line = &self.lines[self.cursor_line];
+            let next_segs = wrap_line_segments(next_line, wrap_cols);
+            let first_seg = next_segs[0];
+            let is_last = next_segs.len() == 1;
+            self.cursor_col = Self::char_col_for_visual_col_in_segment(
+                next_line,
+                first_seg,
+                is_last,
+                target_vcol,
+            );
+        }
+    }
+
+    pub fn move_line_start_wrapped(&mut self, wrap_cols: usize) {
+        self.preferred_visual_col = None;
+        let cur_line = &self.lines[self.cursor_line];
+        let segments = wrap_line_segments(cur_line, wrap_cols);
+        let (seg_idx, _) = locate_cursor_in_wrapped_line(&segments, self.cursor_col);
+        let seg_start = segments[seg_idx].start_char;
+        if self.cursor_col != seg_start {
+            self.cursor_col = seg_start;
+        } else {
+            // Second press jumps to logical line start
+            self.cursor_col = 0;
+        }
+    }
+
+    pub fn move_line_end_wrapped(&mut self, wrap_cols: usize) {
+        self.preferred_visual_col = None;
+        let cur_line = &self.lines[self.cursor_line];
+        let segments = wrap_line_segments(cur_line, wrap_cols);
+        let (seg_idx, _) = locate_cursor_in_wrapped_line(&segments, self.cursor_col);
+        let is_last = seg_idx + 1 == segments.len();
+        let visual_end = if is_last {
+            segments[seg_idx].end_char
+        } else {
+            segments[seg_idx].end_char.saturating_sub(1)
+        };
+        if self.cursor_col != visual_end {
+            self.cursor_col = visual_end;
+        } else {
+            // Second press jumps to logical line end
+            self.cursor_col = self.line_char_len(self.cursor_line);
+        }
+    }
+
+    pub fn move_page_up_wrapped(&mut self, visible_rows: usize, wrap_cols: usize) {
+        for _ in 0..visible_rows.max(1) {
+            self.move_up_wrapped(wrap_cols);
+        }
+    }
+
+    pub fn move_page_down_wrapped(&mut self, visible_rows: usize, wrap_cols: usize) {
+        for _ in 0..visible_rows.max(1) {
+            self.move_down_wrapped(wrap_cols);
+        }
+    }
+
     pub fn move_left(&mut self) {
         self.preferred_visual_col = None;
         if self.cursor_col > 0 {
@@ -367,6 +579,149 @@ impl TextBuffer {
         self.cursor_col = self.char_col_for_visual_col(self.cursor_line, target_vcol);
     }
 
+    // --- Range Selection ---
+
+    /// Start tracking a selection anchor at the current cursor if not already selecting.
+    pub fn begin_selection(&mut self) {
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some((self.cursor_line, self.cursor_col));
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// Return normalized `(start, end)` selection bounds where `start < end`,
+    /// clamped to current buffer dimensions, or `None` if no non-empty selection exists.
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a_line, a_col) = self.selection_anchor?;
+        let max_line = self.lines.len().saturating_sub(1);
+        let a_line = a_line.min(max_line);
+        let a_col = a_col.min(self.line_char_len(a_line));
+        let c_line = self.cursor_line.min(max_line);
+        let c_col = self.cursor_col.min(self.line_char_len(c_line));
+        let anchor = (a_line, a_col);
+        let cursor = (c_line, c_col);
+        if anchor == cursor {
+            None
+        } else if anchor < cursor {
+            Some((anchor, cursor))
+        } else {
+            Some((cursor, anchor))
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    /// Extract the selected text (lines joined with `\n`), or `None` if no selection is active.
+    pub fn selected_text(&self) -> Option<String> {
+        let ((s_line, s_col), (e_line, e_col)) = self.selection_range()?;
+        if s_line == e_line {
+            let line = &self.lines[s_line];
+            let sb = char_to_byte_idx(line, s_col);
+            let eb = char_to_byte_idx(line, e_col);
+            return Some(line[sb..eb].to_string());
+        }
+        let mut out = String::new();
+        let first = &self.lines[s_line];
+        let sb = char_to_byte_idx(first, s_col);
+        out.push_str(&first[sb..]);
+        for line in &self.lines[(s_line + 1)..e_line] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        out.push('\n');
+        let last = &self.lines[e_line];
+        let eb = char_to_byte_idx(last, e_col);
+        out.push_str(&last[..eb]);
+        Some(out)
+    }
+
+    /// Select the entire buffer content.
+    pub fn select_all(&mut self) {
+        self.preferred_visual_col = None;
+        let last_line = self.lines.len().saturating_sub(1);
+        let last_col = self.line_char_len(last_line);
+        if last_line == 0 && last_col == 0 {
+            self.selection_anchor = None;
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+        } else {
+            self.selection_anchor = Some((0, 0));
+            self.cursor_line = last_line;
+            self.cursor_col = last_col;
+        }
+    }
+
+    /// Select the contiguous word / character-class run at `(line, col)` (for double-click).
+    pub fn select_word_at(&mut self, line: usize, col: usize) {
+        self.preferred_visual_col = None;
+        let max_line = self.lines.len().saturating_sub(1);
+        let line = line.min(max_line);
+        let chars: Vec<char> = self.lines[line].chars().collect();
+        if chars.is_empty() {
+            self.selection_anchor = None;
+            self.cursor_line = line;
+            self.cursor_col = 0;
+            return;
+        }
+        let idx = col.min(chars.len() - 1);
+        let class = classify_char(chars[idx]);
+        let mut start = idx;
+        while start > 0 && classify_char(chars[start - 1]) == class {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && classify_char(chars[end]) == class {
+            end += 1;
+        }
+        self.selection_anchor = Some((line, start));
+        self.cursor_line = line;
+        self.cursor_col = end;
+    }
+
+    /// Delete the active selection without pushing an undo snapshot (caller must push undo).
+    fn delete_selection_internal(&mut self) -> bool {
+        let Some(((s_line, s_col), (e_line, e_col))) = self.selection_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        if s_line == e_line {
+            let line = &mut self.lines[s_line];
+            let sb = char_to_byte_idx(line, s_col);
+            let eb = char_to_byte_idx(line, e_col);
+            line.replace_range(sb..eb, "");
+        } else {
+            let sb = char_to_byte_idx(&self.lines[s_line], s_col);
+            let eb = char_to_byte_idx(&self.lines[e_line], e_col);
+            let tail = self.lines[e_line][eb..].to_string();
+            self.lines[s_line].truncate(sb);
+            self.lines[s_line].push_str(&tail);
+            self.lines.drain((s_line + 1)..=e_line);
+        }
+        self.cursor_line = s_line;
+        self.cursor_col = s_col;
+        self.selection_anchor = None;
+        self.preferred_visual_col = None;
+        true
+    }
+
+    /// Delete the active selection in a single atomic Undo step.
+    pub fn delete_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            self.selection_anchor = None;
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.delete_selection_internal();
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     // --- Undo / Redo ---
 
     fn current_snapshot(&self) -> UndoSnapshot {
@@ -403,6 +758,7 @@ impl TextBuffer {
         self.cursor_line = prev.cursor_line;
         self.cursor_col = prev.cursor_col;
         self.dirty = prev.dirty;
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
         self.revision = self.revision.wrapping_add(1);
         true
@@ -417,6 +773,7 @@ impl TextBuffer {
         self.cursor_line = next.cursor_line;
         self.cursor_col = next.cursor_col;
         self.dirty = next.dirty;
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
         self.revision = self.revision.wrapping_add(1);
         true
@@ -429,6 +786,7 @@ impl TextBuffer {
             return;
         }
         self.push_undo_snapshot();
+        self.delete_selection_internal();
         self.preferred_visual_col = None;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut parts = normalized.split('\n');
@@ -453,6 +811,7 @@ impl TextBuffer {
 
     pub fn insert_newline(&mut self) {
         self.push_undo_snapshot();
+        self.delete_selection_internal();
         self.preferred_visual_col = None;
         self.insert_newline_internal();
         self.dirty = true;
@@ -467,8 +826,13 @@ impl TextBuffer {
         self.cursor_col = 0;
     }
 
-    /// Delete the character before the cursor (BackSpace / Ctrl+H).
+    /// Delete the active selection, or the character before the cursor (BackSpace / Ctrl+H).
     pub fn backspace(&mut self) {
+        if self.has_selection() {
+            self.delete_selection();
+            return;
+        }
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
         if self.cursor_col > 0 {
             self.push_undo_snapshot();
@@ -491,8 +855,13 @@ impl TextBuffer {
         }
     }
 
-    /// Delete the character at the cursor (Ctrl+G / Delete).
+    /// Delete the active selection, or the character at the cursor (Ctrl+G / Delete).
     pub fn delete_char_at_cursor(&mut self) {
+        if self.has_selection() {
+            self.delete_selection();
+            return;
+        }
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
         let len = self.line_char_len(self.cursor_line);
         if self.cursor_col < len {
@@ -514,6 +883,7 @@ impl TextBuffer {
 
     /// Delete the entire current line (Ctrl+Y).
     pub fn delete_current_line(&mut self) {
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
         if self.lines.len() == 1 {
             if !self.lines[0].is_empty() {
@@ -556,6 +926,7 @@ impl TextBuffer {
         }
 
         self.push_undo_snapshot();
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
 
         let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
@@ -599,6 +970,7 @@ impl TextBuffer {
         }
 
         self.push_undo_snapshot();
+        self.selection_anchor = None;
         self.preferred_visual_col = None;
 
         let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
@@ -798,5 +1170,123 @@ mod tests {
         // Single undo reverts all 3 replacements atomically
         assert!(buf.undo());
         assert_eq!(buf.lines, vec!["こんにちは世界", "世界は広い 世界"]);
+    }
+
+    #[test]
+    fn test_wrap_line_segments_and_wrapped_cursor_navigation() {
+        // 1. ASCII wrapping at 10 cols
+        let segs = wrap_line_segments("0123456789abcdefghijXY", 10);
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].start_char, segs[0].end_char), (0, 10));
+        assert_eq!((segs[1].start_char, segs[1].end_char), (10, 20));
+        assert_eq!((segs[2].start_char, segs[2].end_char), (20, 22));
+        assert_eq!(locate_cursor_in_wrapped_line(&segs, 0), (0, 0));
+        assert_eq!(locate_cursor_in_wrapped_line(&segs, 10), (1, 0));
+        assert_eq!(locate_cursor_in_wrapped_line(&segs, 22), (2, 2));
+
+        // 2. Full-width Japanese chars (width 2 each) never split mid-char at odd width (9 cols -> 4 chars = 8 cols)
+        let ja_line = "あいうえおかき";
+        let ja_segs = wrap_line_segments(ja_line, 9);
+        assert_eq!(ja_segs.len(), 2);
+        assert_eq!(&ja_line[ja_segs[0].start_byte..ja_segs[0].end_byte], "あいうえ");
+        assert_eq!(&ja_line[ja_segs[1].start_byte..ja_segs[1].end_byte], "おかき");
+
+        // 3. Wrapped vertical movement (Ctrl+E / Ctrl+X) traverses visual rows first, then logical lines
+        let mut buf = TextBuffer::new();
+        buf.lines = vec!["0123456789abcdefghijXY".to_string(), "next".to_string()];
+        buf.set_cursor(0, 3); // seg 0, col 3
+
+        buf.move_down_wrapped(10);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 13)); // seg 1, col 3
+
+        buf.move_down_wrapped(10);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 22)); // seg 2 ("XY") clamped to end
+
+        buf.move_down_wrapped(10);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 3)); // next logical line, preferred col 3 restored!
+
+        buf.move_up_wrapped(10);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 22)); // back to last seg of line 0
+
+        buf.move_up_wrapped(10);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 13)); // back to seg 1, col 3
+
+        // 4. Wrapped Home / End: first press targets visual row start/end, second press targets logical line start/end
+        buf.set_cursor(0, 14); // middle of seg 1 (10..20)
+        buf.move_line_start_wrapped(10);
+        assert_eq!(buf.cursor_col, 10);
+        buf.move_line_start_wrapped(10);
+        assert_eq!(buf.cursor_col, 0);
+
+        buf.set_cursor(0, 14);
+        buf.move_line_end_wrapped(10);
+        assert_eq!(buf.cursor_col, 19); // visual end of non-last seg (stays on seg 1)
+        buf.move_line_end_wrapped(10);
+        assert_eq!(buf.cursor_col, 22); // logical line end
+    }
+
+    #[test]
+    fn test_selection_extract_word_select_and_single_undo_edits() {
+        let mut buf = TextBuffer::new();
+        buf.insert_text("Hello 日本語テスト world\nSecond line\nThird line");
+
+        // 1. Word selection (ASCII & Japanese CJK / Katakana)
+        buf.select_word_at(0, 7); // inside "日本語"
+        assert_eq!(buf.selected_text().as_deref(), Some("日本語"));
+        assert_eq!(buf.selection_range(), Some(((0, 6), (0, 9))));
+
+        buf.select_word_at(0, 10); // inside "テスト"
+        assert_eq!(buf.selected_text().as_deref(), Some("テスト"));
+
+        // 2. Replace selection with insert_text -> single Undo restores exact original text
+        buf.insert_text("エディタ");
+        assert!(!buf.has_selection());
+        assert_eq!(buf.lines[0], "Hello 日本語エディタ world");
+        assert!(buf.undo());
+        assert_eq!(buf.lines[0], "Hello 日本語テスト world");
+        assert!(!buf.has_selection());
+
+        // 3. Multi-line backward selection + Backspace -> single Undo restores all lines
+        buf.set_cursor(2, 5); // "Third"
+        buf.begin_selection();
+        buf.set_cursor(0, 13); // before "world"
+        assert_eq!(
+            buf.selected_text().as_deref(),
+            Some("world\nSecond line\nThird")
+        );
+        buf.backspace();
+        assert_eq!(buf.lines, vec!["Hello 日本語テスト  line".to_string()]);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 13));
+        assert!(buf.undo());
+        assert_eq!(
+            buf.lines,
+            vec![
+                "Hello 日本語テスト world".to_string(),
+                "Second line".to_string(),
+                "Third line".to_string()
+            ]
+        );
+
+        // 4. Delete key on selection + Redo/Undo
+        buf.set_cursor(1, 0);
+        buf.begin_selection();
+        buf.set_cursor(1, 6);
+        assert_eq!(buf.selected_text().as_deref(), Some("Second"));
+        buf.delete_char_at_cursor();
+        assert_eq!(buf.lines[1], " line");
+        assert!(buf.undo());
+        assert_eq!(buf.lines[1], "Second line");
+
+        // 5. Select All + insert_text replaces entire document in single Undo
+        buf.select_all();
+        assert_eq!(
+            buf.selected_text().as_deref(),
+            Some("Hello 日本語テスト world\nSecond line\nThird line")
+        );
+        buf.insert_text("REPLACED");
+        assert_eq!(buf.lines, vec!["REPLACED".to_string()]);
+        assert!(buf.undo());
+        assert_eq!(buf.lines.len(), 3);
+        assert_eq!(buf.lines[2], "Third line");
     }
 }
