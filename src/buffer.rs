@@ -49,6 +49,40 @@ pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Return the byte range `(start_byte, end_byte)` of characters in `line` that overlap
+/// the visual column interval `[min_col, max_col)` (full-width=2, half-width=1, tab=4).
+/// Returns `None` if no characters on `line` overlap `[min_col, max_col)` (e.g. short/empty line).
+pub fn visual_col_range_to_byte_span(
+    line: &str,
+    min_col: usize,
+    max_col: usize,
+) -> Option<(usize, usize)> {
+    if min_col >= max_col {
+        return None;
+    }
+    let mut col = 0usize;
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte = 0usize;
+
+    for (byte_idx, ch) in line.char_indices() {
+        let cw = char_display_width(ch);
+        let ch_start = col;
+        let ch_end = col + cw;
+        if ch_end > min_col && ch_start < max_col {
+            if start_byte.is_none() {
+                start_byte = Some(byte_idx);
+            }
+            end_byte = byte_idx + ch.len_utf8();
+        }
+        col = ch_end;
+        if col >= max_col {
+            break;
+        }
+    }
+
+    start_byte.map(|sb| (sb, end_byte))
+}
+
 /// Expand tabs to spaces for consistent visual width display.
 pub fn expand_tabs_for_display(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -147,6 +181,12 @@ pub struct TextBuffer {
     pub cursor_col: usize,
     /// Selection anchor `(line, char_col)` when text range selection is active
     pub selection_anchor: Option<(usize, usize)>,
+    /// True when the active selection is a rectangular (box/column) selection
+    pub rect_selection: bool,
+    /// Anchor display column for rectangular selection (full-width=2, half-width=1, tab=4)
+    pub rect_anchor_vcol: Option<usize>,
+    /// Active cursor display column for rectangular selection (preserved across short/empty lines)
+    pub rect_cursor_vcol: Option<usize>,
     /// Remembered visual column for vertical diamond movement (Ctrl+E / Ctrl+X)
     preferred_visual_col: Option<usize>,
     pub file_path: Option<PathBuf>,
@@ -172,6 +212,9 @@ impl TextBuffer {
             cursor_line: 0,
             cursor_col: 0,
             selection_anchor: None,
+            rect_selection: false,
+            rect_anchor_vcol: None,
+            rect_cursor_vcol: None,
             preferred_visual_col: None,
             file_path: None,
             dirty: false,
@@ -196,6 +239,9 @@ impl TextBuffer {
             cursor_line: 0,
             cursor_col: 0,
             selection_anchor: None,
+            rect_selection: false,
+            rect_anchor_vcol: None,
+            rect_cursor_vcol: None,
             preferred_visual_col: None,
             file_path: Some(path.to_path_buf()),
             dirty: false,
@@ -579,22 +625,163 @@ impl TextBuffer {
         self.cursor_col = self.char_col_for_visual_col(self.cursor_line, target_vcol);
     }
 
-    // --- Range Selection ---
+    // --- Range & Rectangular Selection ---
 
-    /// Start tracking a selection anchor at the current cursor if not already selecting.
+    /// Start tracking a normal selection anchor at the current cursor if not already selecting.
     pub fn begin_selection(&mut self) {
-        if self.selection_anchor.is_none() {
+        if self.rect_selection {
+            self.rect_selection = false;
+            self.rect_anchor_vcol = None;
+            self.rect_cursor_vcol = None;
+            self.selection_anchor = Some((self.cursor_line, self.cursor_col));
+        } else if self.selection_anchor.is_none() {
             self.selection_anchor = Some((self.cursor_line, self.cursor_col));
         }
     }
 
     pub fn clear_selection(&mut self) {
         self.selection_anchor = None;
+        self.rect_selection = false;
+        self.rect_anchor_vcol = None;
+        self.rect_cursor_vcol = None;
     }
 
-    /// Return normalized `(start, end)` selection bounds where `start < end`,
-    /// clamped to current buffer dimensions, or `None` if no non-empty selection exists.
+    /// Enter rectangular (box/column) selection mode anchored at the current cursor if not already active.
+    pub fn begin_rect_selection(&mut self) {
+        if !self.rect_selection {
+            let vcol = self.visual_col_at(self.cursor_line, self.cursor_col);
+            self.rect_selection = true;
+            self.selection_anchor = Some((self.cursor_line, self.cursor_col));
+            self.rect_anchor_vcol = Some(vcol);
+            self.rect_cursor_vcol = Some(vcol);
+        }
+    }
+
+    /// Start a new rectangular selection anchored at `(line, col)` with explicit display column `vcol`
+    /// (used for Alt+Drag / Ctrl+Alt+Drag mouse selection).
+    pub fn begin_rect_selection_at(&mut self, line: usize, col: usize, vcol: usize) {
+        let max_line = self.lines.len().saturating_sub(1);
+        self.cursor_line = line.min(max_line);
+        self.cursor_col = col.min(self.line_char_len(self.cursor_line));
+        self.rect_selection = true;
+        self.selection_anchor = Some((self.cursor_line, self.cursor_col));
+        self.rect_anchor_vcol = Some(vcol);
+        self.rect_cursor_vcol = Some(vcol);
+        self.preferred_visual_col = None;
+    }
+
+    /// Update the active end of a rectangular selection to `(line, col)` with explicit display column `vcol`.
+    pub fn update_rect_selection_cursor(&mut self, line: usize, col: usize, vcol: usize) {
+        let max_line = self.lines.len().saturating_sub(1);
+        self.cursor_line = line.min(max_line);
+        self.cursor_col = col.min(self.line_char_len(self.cursor_line));
+        self.rect_cursor_vcol = Some(vcol);
+        self.preferred_visual_col = None;
+    }
+
+    pub fn move_rect_up(&mut self) {
+        self.begin_rect_selection();
+        if self.cursor_line > 0 {
+            self.cursor_line -= 1;
+        }
+        let vcol = self.rect_cursor_vcol.unwrap_or(0);
+        self.cursor_col = self.char_col_for_visual_col(self.cursor_line, vcol);
+        self.preferred_visual_col = None;
+    }
+
+    pub fn move_rect_down(&mut self) {
+        self.begin_rect_selection();
+        if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
+        }
+        let vcol = self.rect_cursor_vcol.unwrap_or(0);
+        self.cursor_col = self.char_col_for_visual_col(self.cursor_line, vcol);
+        self.preferred_visual_col = None;
+    }
+
+    pub fn move_rect_left(&mut self) {
+        self.begin_rect_selection();
+        let cur_vcol = self.rect_cursor_vcol.unwrap_or(0);
+        if cur_vcol == 0 {
+            self.cursor_col = 0;
+            return;
+        }
+        let line_len = self.line_char_len(self.cursor_line);
+        let line_vcol = self.visual_col_at(self.cursor_line, line_len);
+        if cur_vcol > line_vcol {
+            self.rect_cursor_vcol = Some(cur_vcol - 1);
+            self.cursor_col = line_len;
+        } else if self.cursor_col > 0 {
+            let char_vcol = self.visual_col_at(self.cursor_line, self.cursor_col);
+            if char_vcol < cur_vcol {
+                self.rect_cursor_vcol = Some(char_vcol);
+            } else {
+                self.cursor_col -= 1;
+                self.rect_cursor_vcol = Some(self.visual_col_at(self.cursor_line, self.cursor_col));
+            }
+        } else {
+            self.rect_cursor_vcol = Some(cur_vcol.saturating_sub(1));
+        }
+        self.preferred_visual_col = None;
+    }
+
+    pub fn move_rect_right(&mut self) {
+        self.begin_rect_selection();
+        let cur_vcol = self.rect_cursor_vcol.unwrap_or(0);
+        let line_len = self.line_char_len(self.cursor_line);
+        let line_vcol = self.visual_col_at(self.cursor_line, line_len);
+        if cur_vcol >= line_vcol {
+            self.rect_cursor_vcol = Some(cur_vcol + 1);
+            self.cursor_col = line_len;
+        } else {
+            let mut col = 0usize;
+            let mut next_char_idx = line_len;
+            let mut next_vcol = line_vcol;
+            for (i, ch) in self.lines[self.cursor_line].chars().enumerate() {
+                col += char_display_width(ch);
+                if col > cur_vcol {
+                    next_char_idx = i + 1;
+                    next_vcol = col;
+                    break;
+                }
+            }
+            self.cursor_col = next_char_idx;
+            self.rect_cursor_vcol = Some(next_vcol);
+        }
+        self.preferred_visual_col = None;
+    }
+
+    /// Return normalized rectangular selection bounds `(start_row, end_row, min_col, max_col)`
+    /// where `start_row <= end_row` and `min_col < max_col` (in display columns),
+    /// or `None` if rectangular selection is inactive or has zero width.
+    pub fn rect_selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        if !self.rect_selection {
+            return None;
+        }
+        let (a_line, _) = self.selection_anchor?;
+        let a_vcol = self.rect_anchor_vcol?;
+        let c_vcol = self.rect_cursor_vcol?;
+        let max_line = self.lines.len().saturating_sub(1);
+        let r0 = a_line.min(max_line);
+        let r1 = self.cursor_line.min(max_line);
+        let (start_row, end_row) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
+        let (min_col, max_col) = if a_vcol <= c_vcol {
+            (a_vcol, c_vcol)
+        } else {
+            (c_vcol, a_vcol)
+        };
+        if min_col == max_col {
+            return None;
+        }
+        Some((start_row, end_row, min_col, max_col))
+    }
+
+    /// Return normalized `(start, end)` linear selection bounds where `start < end`,
+    /// clamped to current buffer dimensions, or `None` if no non-empty linear selection exists.
     pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        if self.rect_selection {
+            return None;
+        }
         let (a_line, a_col) = self.selection_anchor?;
         let max_line = self.lines.len().saturating_sub(1);
         let a_line = a_line.min(max_line);
@@ -613,11 +800,28 @@ impl TextBuffer {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.selection_range().is_some()
+        if self.rect_selection {
+            self.rect_selection_bounds().is_some()
+        } else {
+            self.selection_range().is_some()
+        }
     }
 
     /// Extract the selected text (lines joined with `\n`), or `None` if no selection is active.
     pub fn selected_text(&self) -> Option<String> {
+        if self.rect_selection {
+            let (start_row, end_row, min_col, max_col) = self.rect_selection_bounds()?;
+            let mut parts = Vec::with_capacity(end_row - start_row + 1);
+            for row in start_row..=end_row {
+                let line = &self.lines[row];
+                if let Some((sb, eb)) = visual_col_range_to_byte_span(line, min_col, max_col) {
+                    parts.push(&line[sb..eb]);
+                } else {
+                    parts.push("");
+                }
+            }
+            return Some(parts.join("\n"));
+        }
         let ((s_line, s_col), (e_line, e_col)) = self.selection_range()?;
         if s_line == e_line {
             let line = &self.lines[s_line];
@@ -643,6 +847,9 @@ impl TextBuffer {
     /// Select the entire buffer content.
     pub fn select_all(&mut self) {
         self.preferred_visual_col = None;
+        self.rect_selection = false;
+        self.rect_anchor_vcol = None;
+        self.rect_cursor_vcol = None;
         let last_line = self.lines.len().saturating_sub(1);
         let last_col = self.line_char_len(last_line);
         if last_line == 0 && last_col == 0 {
@@ -659,6 +866,9 @@ impl TextBuffer {
     /// Select the contiguous word / character-class run at `(line, col)` (for double-click).
     pub fn select_word_at(&mut self, line: usize, col: usize) {
         self.preferred_visual_col = None;
+        self.rect_selection = false;
+        self.rect_anchor_vcol = None;
+        self.rect_cursor_vcol = None;
         let max_line = self.lines.len().saturating_sub(1);
         let line = line.min(max_line);
         let chars: Vec<char> = self.lines[line].chars().collect();
@@ -684,9 +894,32 @@ impl TextBuffer {
     }
 
     /// Delete the active selection without pushing an undo snapshot (caller must push undo).
+    /// Returns `true` if any buffer text was actually modified.
     fn delete_selection_internal(&mut self) -> bool {
+        if self.rect_selection {
+            let Some((start_row, end_row, min_col, max_col)) = self.rect_selection_bounds() else {
+                self.clear_selection();
+                return false;
+            };
+            let mut changed = false;
+            for row in start_row..=end_row {
+                if let Some((sb, eb)) =
+                    visual_col_range_to_byte_span(&self.lines[row], min_col, max_col)
+                {
+                    if sb < eb {
+                        self.lines[row].replace_range(sb..eb, "");
+                        changed = true;
+                    }
+                }
+            }
+            self.cursor_line = start_row;
+            self.cursor_col = self.char_col_for_visual_col(start_row, min_col);
+            self.clear_selection();
+            self.preferred_visual_col = None;
+            return changed;
+        }
         let Some(((s_line, s_col), (e_line, e_col))) = self.selection_range() else {
-            self.selection_anchor = None;
+            self.clear_selection();
             return false;
         };
         if s_line == e_line {
@@ -704,7 +937,7 @@ impl TextBuffer {
         }
         self.cursor_line = s_line;
         self.cursor_col = s_col;
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         true
     }
@@ -712,11 +945,14 @@ impl TextBuffer {
     /// Delete the active selection in a single atomic Undo step.
     pub fn delete_selection(&mut self) -> bool {
         if !self.has_selection() {
-            self.selection_anchor = None;
+            self.clear_selection();
             return false;
         }
         self.push_undo_snapshot();
-        self.delete_selection_internal();
+        if !self.delete_selection_internal() {
+            self.undo_stack.pop();
+            return false;
+        }
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
         true
@@ -758,7 +994,7 @@ impl TextBuffer {
         self.cursor_line = prev.cursor_line;
         self.cursor_col = prev.cursor_col;
         self.dirty = prev.dirty;
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         self.revision = self.revision.wrapping_add(1);
         true
@@ -773,7 +1009,7 @@ impl TextBuffer {
         self.cursor_line = next.cursor_line;
         self.cursor_col = next.cursor_col;
         self.dirty = next.dirty;
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         self.revision = self.revision.wrapping_add(1);
         true
@@ -832,7 +1068,7 @@ impl TextBuffer {
             self.delete_selection();
             return;
         }
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         if self.cursor_col > 0 {
             self.push_undo_snapshot();
@@ -861,7 +1097,7 @@ impl TextBuffer {
             self.delete_selection();
             return;
         }
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         let len = self.line_char_len(self.cursor_line);
         if self.cursor_col < len {
@@ -883,7 +1119,7 @@ impl TextBuffer {
 
     /// Delete the entire current line (Ctrl+Y).
     pub fn delete_current_line(&mut self) {
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
         if self.lines.len() == 1 {
             if !self.lines[0].is_empty() {
@@ -926,7 +1162,7 @@ impl TextBuffer {
         }
 
         self.push_undo_snapshot();
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
 
         let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
@@ -970,7 +1206,7 @@ impl TextBuffer {
         }
 
         self.push_undo_snapshot();
-        self.selection_anchor = None;
+        self.clear_selection();
         self.preferred_visual_col = None;
 
         let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
@@ -1288,5 +1524,74 @@ mod tests {
         assert!(buf.undo());
         assert_eq!(buf.lines.len(), 3);
         assert_eq!(buf.lines[2], "Third line");
+    }
+
+    #[test]
+    fn test_rectangular_selection_mixed_width_quote_strip_and_single_undo() {
+        // Verify visual_col_range_to_byte_span across full-width, half-width, short & empty lines
+        assert_eq!(visual_col_range_to_byte_span("> 日本語", 0, 2), Some((0, 2)));
+        assert_eq!(
+            visual_col_range_to_byte_span("あいう", 2, 6),
+            Some(("あ".len(), "あいう".len()))
+        );
+        assert_eq!(visual_col_range_to_byte_span("", 0, 2), None);
+        assert_eq!(visual_col_range_to_byte_span(">", 0, 2), Some((0, 1)));
+        assert_eq!(visual_col_range_to_byte_span(">", 2, 4), None);
+
+        let original = vec![
+            "> 日本語の引用行1".to_string(),
+            "> ASCII quote line 2".to_string(),
+            "".to_string(),
+            ">".to_string(),
+            "> 混在テストABC".to_string(),
+        ];
+        let mut buf = TextBuffer::new();
+        buf.lines = original.clone();
+        buf.set_cursor(0, 0);
+
+        // Select column 0..2 across all 5 lines using rect arrow movement
+        buf.move_rect_right();
+        buf.move_rect_right();
+        for _ in 0..4 {
+            buf.move_rect_down();
+        }
+        assert!(buf.rect_selection);
+        assert!(buf.has_selection());
+        assert_eq!(buf.rect_selection_bounds(), Some((0, 4, 0, 2)));
+        assert_eq!(buf.selection_range(), None);
+        assert_eq!(buf.selected_text().as_deref(), Some("> \n> \n\n>\n> "));
+
+        // Bulk delete with BackSpace (single Undo)
+        buf.backspace();
+        assert!(!buf.rect_selection);
+        assert!(!buf.has_selection());
+        assert_eq!(
+            buf.lines,
+            vec![
+                "日本語の引用行1".to_string(),
+                "ASCII quote line 2".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "混在テストABC".to_string(),
+            ]
+        );
+
+        // Single Undo restores all 5 original lines
+        assert!(buf.undo());
+        assert_eq!(buf.lines, original);
+
+        // Middle column selection [2..6) across full-width ("日本" = 4 cols) & half-width ("ASCI" = 4 cols)
+        buf.begin_rect_selection_at(0, 2, 2);
+        buf.update_rect_selection_cursor(2, 0, 6);
+        assert_eq!(buf.rect_selection_bounds(), Some((0, 2, 2, 6)));
+        assert_eq!(buf.selected_text().as_deref(), Some("日本\nASCI\n"));
+
+        // Bulk delete with Delete key (single Undo)
+        buf.delete_char_at_cursor();
+        assert_eq!(buf.lines[0], "> 語の引用行1");
+        assert_eq!(buf.lines[1], "> I quote line 2");
+        assert_eq!(buf.lines[2], "");
+        assert!(buf.undo());
+        assert_eq!(buf.lines, original);
     }
 }

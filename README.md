@@ -69,6 +69,8 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Hold `Shift` with arrow keys (`←`/`→`/`↑`/`↓`), `Home`/`End`, `PageUp`/`PageDown`, `Ctrl+Shift+←/→` (word selection), or `Shift+Click` to select text with a high-contrast PC-98 bright yellow background (`#E6D228`) and dark navy text. Supports copy (`Ctrl+C`), cut (`Ctrl+X`), delete (`BackSpace`/`Delete`), and overwrite typing in a single atomic Undo step—while preserving VZ `Ctrl+X` downward movement when nothing is selected.
 - **Unsaved Quit Confirmation & Wayland Dark Theme Sync / 未保存終了確認モーダル＆Wayland ダークテーマ枠の強制同期 (v0.4.0)**  
   Closing the window or quitting with unsaved changes opens a PC-98 confirmation modal listing all modified buffers (`[Y]` Save all & quit / `[N]` Quit without saving / `[ESC]` Cancel), and `Ctrl+K+Q` prompts before closing a dirty buffer. Automatically synchronizes the OS window decoration / titlebar to dark theme on Wayland & GNOME so the frame blends seamlessly with the deep navy canvas.
+- **I-Beam Cursor, Mouse Drag Selection & Rectangular (Box) Selection / Iビームカーソル・マウスドラッグ選択・矩形選択 (v0.4.1)**  
+  Hovering or dragging in the editor text area (excluding the line-number gutter, suppressed while modals are open) switches to an I-beam (`Text`) cursor. Left-drag or `Shift+Click` selects normal text ranges, while `Alt+Drag` (`Ctrl+Alt+Drag` on Linux WMs) or `Alt+Shift+Arrow` enters display-column-based rectangular (box) selection (full-width = 2 cols, half-width = 1 col) with yellow highlight and single-Undo `Ctrl+C` / `Ctrl+X` / `Delete` / `BackSpace` bulk editing.
 
 ---
 
@@ -80,8 +82,10 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | :--- | :--- | :--- |
 | `Ctrl+E` / `S` / `D` / `X` | Diamond cursor Up / Left / Right / Down (`Ctrl+X` cuts when selected) | ダイヤモンドカーソル移動（ビュー時は上下スクロール、選択中は `Ctrl+X` で切取） |
 | `Shift` + `←`/`→`/`↑`/`↓` / `Home` / `End` / `PgUp` / `PgDn` | Extend/shrink range selection (yellow highlight) | 範囲選択の拡張・縮小（黄色ハイライト表示） |
+| Left-drag / `Shift` + Click | Mouse drag range selection / extend selection | マウスドラッグ通常範囲選択 / 範囲拡張 |
+| `Alt` + Left-drag (`Ctrl+Alt` + Left-drag) / `Alt+Shift` + `↑`/`↓`/`←`/`→` | Rectangular (box) selection by display column | 表示カラム基準の矩形選択（ボックス選択） |
 | `Ctrl+Shift+←` / `→` | Extend range selection by word | 単語単位の範囲選択 |
-| `Ctrl+C` / `Ctrl+X` | Copy / Cut active selection | 選択範囲のコピー / 切り取り |
+| `Ctrl+C` / `Ctrl+X` | Copy / Cut active selection (normal or rectangular) | 選択範囲のコピー / 切り取り（通常・矩形対応） |
 | `Ctrl+A` / `F7` / `F8` | Move word Left / Right (JP & ASCII aware) | 単語単位の左・右移動（日本語・英数対応） |
 | `Ctrl+Q+S` / `Ctrl+Q+D` | Line start / Line end (`Home` / `End`) | 行頭・行末移動（`Home` / `End` も可） |
 | `Ctrl+Q+R` / `Ctrl+Q+C` | Document top / bottom | ファイル先頭・末尾移動 |
@@ -188,13 +192,14 @@ cp target/release/lz ./lz
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.4.0）
+### Completed / 実装済み（〜 v0.4.1）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
 - [x] **v0.2.0**: Real-time font size scaling (`Ctrl++`/`-`/`0`), Markdown Edit/View mode (`Ctrl+P` / `Ctrl+K+V` / `Alt+P`), VZ-safe GUI menu bar, Undo/Redo, clipboard operations, dynamic OS window title bar
 - [x] **v0.3.0**: VZ-style search & replace bar (`Ctrl+Q+F` / `Ctrl+F`, `Ctrl+L`, `Ctrl+Q+A` / `Ctrl+H`) with live editor highlights, 1-by-1 replace, atomic Replace All, and native GNOME Wayland Adwaita CSD window title rendering
 - [x] **v0.4.0**: PC-98 Settings dialog & `~/.config/lz-editor/config.toml` persistence, `80×24` text-grid window auto-sizing, newline (`↵`) / full-width space (`□`) / tab (`›`) markers & right-edge word wrap, `Shift + Cursor` range selection with PC-98 bright yellow highlight, unsaved-changes quit/close confirmation modal, and forced Wayland dark window-frame theme sync
+- [x] **v0.4.1**: I-beam text cursor in editor body (with modal suppression), mouse drag & `Shift+Click` range selection, and display-column rectangular (box) selection (`Alt+Drag` / `Ctrl+Alt+Drag` / `Alt+Shift+Arrow`) with single-Undo bulk copy (`Ctrl+C`), cut (`Ctrl+X`), and delete (`Delete`/`BackSpace`)
 
 ### Planned / 今後の予定
 

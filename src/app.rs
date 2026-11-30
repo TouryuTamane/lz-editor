@@ -1410,17 +1410,23 @@ impl LzEditorApp {
     }
 
     fn copy_selection(&mut self, ctx: &egui::Context) -> bool {
+        let is_rect = self.cur_buf().rect_selection;
         let Some(text) = self.cur_buf().selected_text() else {
             return false;
         };
         let char_count = text.chars().count();
         self.internal_clipboard = text.clone();
         ctx.copy_text(text);
-        self.status_message = format!("選択範囲 ({char_count}文字) をコピーしました");
+        self.status_message = if is_rect {
+            format!("矩形選択 ({char_count}文字) をコピーしました")
+        } else {
+            format!("選択範囲 ({char_count}文字) をコピーしました")
+        };
         true
     }
 
     fn cut_selection(&mut self, ctx: &egui::Context) -> bool {
+        let is_rect = self.cur_buf().rect_selection;
         let Some(text) = self.cur_buf().selected_text() else {
             return false;
         };
@@ -1429,7 +1435,11 @@ impl LzEditorApp {
         ctx.copy_text(text);
         self.cur_buf_mut().delete_selection();
         self.need_scroll_to_cursor = true;
-        self.status_message = format!("選択範囲 ({char_count}文字) を切り取りました");
+        self.status_message = if is_rect {
+            format!("矩形選択 ({char_count}文字) を切り取りました")
+        } else {
+            format!("選択範囲 ({char_count}文字) を切り取りました")
+        };
         true
     }
 
@@ -1517,6 +1527,16 @@ impl LzEditorApp {
             vertical_arrows: true,
             escape: true,
         }
+    }
+
+    /// True when any modal dialog, popup menu, help overlay, or inline prompt is open.
+    fn has_modal_overlay(&self) -> bool {
+        self.open_menu.is_some()
+            || self.show_help
+            || self.show_about
+            || self.show_settings
+            || self.filer_modal.is_some()
+            || self.inline_prompt.is_some()
     }
 
     /// True when the plain-text editor canvas (not MD View, dialogs, menus or the search inputs)
@@ -2767,6 +2787,37 @@ impl LzEditorApp {
                         suppress_text_this_frame = true;
                         self.toggle_markdown_view();
                         continue;
+                    }
+
+                    // 3.7. Alt+Shift+Arrow: Rectangular (box/column) selection
+                    if modifiers.alt && modifiers.shift && !ctrl && !in_md_view {
+                        let handled = match key {
+                            Key::ArrowUp => {
+                                self.cur_buf_mut().move_rect_up();
+                                self.need_scroll_to_cursor = true;
+                                true
+                            }
+                            Key::ArrowDown => {
+                                self.cur_buf_mut().move_rect_down();
+                                self.need_scroll_to_cursor = true;
+                                true
+                            }
+                            Key::ArrowLeft => {
+                                self.cur_buf_mut().move_rect_left();
+                                self.need_scroll_to_cursor = true;
+                                true
+                            }
+                            Key::ArrowRight => {
+                                self.cur_buf_mut().move_rect_right();
+                                self.need_scroll_to_cursor = true;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            suppress_text_this_frame = true;
+                            continue;
+                        }
                     }
 
                     // 4. VZ Ctrl-based bindings + Ctrl+(Shift)+Arrow word/doc navigation
@@ -4742,6 +4793,50 @@ impl LzEditorApp {
         ))
     }
 
+    /// Pixel rectangle of a rectangular (box/column) selection on one visual row,
+    /// using display columns (`min_col..max_col`, full-width=2, half-width=1, tab=4)
+    /// so every row in `start_row..=end_row` aligns into a crisp vertical rectangle.
+    #[allow(clippy::too_many_arguments)]
+    fn rect_selection_rect_for_row(
+        bounds: (usize, usize, usize, usize),
+        line: &str,
+        vr: &VisualRow,
+        seg_str: &str,
+        text_origin_x: f32,
+        y: f32,
+        line_height: f32,
+        half_char_w: f32,
+    ) -> Option<Rect> {
+        let (start_row, end_row, min_col, max_col) = bounds;
+        if vr.line_idx < start_row || vr.line_idx > end_row || min_col >= max_col {
+            return None;
+        }
+        let seg_start_vcol: usize = line[..vr.seg.start_byte]
+            .chars()
+            .map(char_display_width)
+            .sum();
+        let seg_end_vcol =
+            seg_start_vcol + seg_str.chars().map(char_display_width).sum::<usize>();
+        let ov_start = min_col.max(seg_start_vcol);
+        let ov_end = if vr.is_last_seg {
+            max_col
+        } else {
+            max_col.min(seg_end_vcol)
+        };
+        if ov_start >= ov_end {
+            return None;
+        }
+        let x0 = text_origin_x + (ov_start - seg_start_vcol) as f32 * half_char_w;
+        let x1 = text_origin_x + (ov_end - seg_start_vcol) as f32 * half_char_w;
+        if x1 <= x0 {
+            return None;
+        }
+        Some(Rect::from_min_max(
+            Pos2::new(x0, y),
+            Pos2::new(x1, y + line_height),
+        ))
+    }
+
     fn render_editor_canvas(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG_NAVY))
@@ -4950,91 +5045,173 @@ impl LzEditorApp {
                     scroll_x.clamp(0.0, max_scroll_x)
                 };
 
-                // Click-to-place cursor (supports both normal and wrapped visual rows)
-                if response.clicked()
-                    && self.open_menu.is_none()
-                    && !self.show_about
-                    && !self.show_settings
-                    && self.filer_modal.is_none()
-                    && self.inline_prompt.is_none()
-                {
-                    if let Some(pointer_pos) = response.interact_pointer_pos() {
-                        if editor_rect.contains(pointer_pos) {
-                            let rel_y = pointer_pos.y - editor_rect.min.y - top_pad + scroll_y;
-                            let target_vrow = ((rel_y / self.line_height).floor().max(0.0) as usize)
-                                .min(total_vrows.saturating_sub(1));
+                // Mouse pointer interaction: I-beam cursor, click, Shift+Click, drag selection,
+                // and Alt+Drag / Ctrl+Alt+Drag rectangular selection (suppressed when modals open).
+                if self.has_modal_overlay() {
+                    self.mouse_selecting = false;
+                } else {
+                    let (primary_pressed, primary_down, mods, pointer_pos_opt, hover_pos_opt) =
+                        ctx.input(|i| {
+                            (
+                                i.pointer.primary_pressed(),
+                                i.pointer.primary_down(),
+                                i.modifiers,
+                                i.pointer.interact_pos(),
+                                i.pointer.hover_pos(),
+                            )
+                        });
 
-                            let (target_line, seg, is_last_seg) = if word_wrap {
-                                let vr = self.cur_slot().wrap_rows[target_vrow];
-                                (vr.line_idx, vr.seg, vr.is_last_seg)
-                            } else {
-                                let l = target_vrow.min(total_lines.saturating_sub(1));
-                                let line_len = self.cur_buf().lines[l].len();
-                                let char_len = self.cur_buf().line_char_len(l);
-                                (
-                                    l,
-                                    WrapSegment {
-                                        start_byte: 0,
-                                        end_byte: line_len,
-                                        start_char: 0,
-                                        end_char: char_len,
-                                    },
-                                    true,
-                                )
-                            };
+                    let pointer_to_buf_pos = |app: &LzEditorApp, pointer_pos: Pos2| -> (usize, usize, usize) {
+                        let rel_y = pointer_pos.y - editor_rect.min.y - top_pad + scroll_y;
+                        let target_vrow = ((rel_y / app.line_height).floor().max(0.0) as usize)
+                            .min(total_vrows.saturating_sub(1));
 
-                            let click_x =
-                                (pointer_pos.x - editor_rect.min.x - left_pad + scroll_x).max(0.0);
-                            let seg_str =
-                                self.cur_buf().lines[target_line][seg.start_byte..seg.end_byte]
-                                    .to_string();
-                            let seg_char_len = seg.end_char.saturating_sub(seg.start_char);
-                            let best_rel_col = ui.fonts(|f| {
-                                let mut best_col = 0usize;
-                                let mut best_dist = click_x;
-                                let mut acc = String::new();
-                                for (idx, c) in seg_str.chars().enumerate() {
-                                    if c == '\t' {
-                                        acc.push_str("    ");
-                                    } else {
-                                        acc.push(c);
-                                    }
-                                    let w = f
-                                        .layout_no_wrap(acc.clone(), font_id.clone(), TEXT_WHITE)
-                                        .size()
-                                        .x;
-                                    let dist = (w - click_x).abs();
-                                    if dist < best_dist {
-                                        best_dist = dist;
-                                        best_col = idx + 1;
-                                    }
-                                    if w > click_x + self.font_size * 2.0 {
-                                        break;
-                                    }
+                        let (target_line, seg, is_last_seg) = if word_wrap {
+                            let vr = app.cur_slot().wrap_rows[target_vrow];
+                            (vr.line_idx, vr.seg, vr.is_last_seg)
+                        } else {
+                            let l = target_vrow.min(total_lines.saturating_sub(1));
+                            let line_len = app.cur_buf().lines[l].len();
+                            let char_len = app.cur_buf().line_char_len(l);
+                            (
+                                l,
+                                WrapSegment {
+                                    start_byte: 0,
+                                    end_byte: line_len,
+                                    start_char: 0,
+                                    end_char: char_len,
+                                },
+                                true,
+                            )
+                        };
+
+                        let click_x =
+                            (pointer_pos.x - editor_rect.min.x - left_pad + scroll_x).max(0.0);
+                        let line_str = &app.cur_buf().lines[target_line];
+                        let seg_str = &line_str[seg.start_byte..seg.end_byte];
+                        let seg_char_len = seg.end_char.saturating_sub(seg.start_char);
+                        let best_rel_col = ui.fonts(|f| {
+                            let mut best_col = 0usize;
+                            let mut best_dist = click_x;
+                            let mut acc = String::new();
+                            for (idx, c) in seg_str.chars().enumerate() {
+                                if c == '\t' {
+                                    acc.push_str("    ");
+                                } else {
+                                    acc.push(c);
                                 }
-                                best_col
-                            });
-                            let clamped_rel = if is_last_seg {
-                                best_rel_col
-                            } else {
-                                best_rel_col.min(seg_char_len.saturating_sub(1))
-                            };
-                            let target_col = seg.start_char + clamped_rel;
-                            self.prefix = PrefixKey::None;
-                            // Shift+Click extends the selection; a plain click collapses it.
-                            if ctx.input(|i| i.modifiers.shift) {
-                                self.cur_buf_mut().begin_selection();
-                            } else {
-                                self.cur_buf_mut().clear_selection();
+                                let w = f
+                                    .layout_no_wrap(acc.clone(), font_id.clone(), TEXT_WHITE)
+                                    .size()
+                                    .x;
+                                let dist = (w - click_x).abs();
+                                if dist < best_dist {
+                                    best_dist = dist;
+                                    best_col = idx + 1;
+                                }
+                                if w > click_x + app.font_size * 2.0 {
+                                    break;
+                                }
                             }
-                            self.cur_buf_mut().set_cursor(target_line, target_col);
-                            if self.search.open {
-                                ctx.memory_mut(|m| {
-                                    m.surrender_focus(egui::Id::new(SEARCH_FIND_INPUT_ID));
-                                    m.surrender_focus(egui::Id::new(SEARCH_REPLACE_INPUT_ID));
-                                });
+                            best_col
+                        });
+                        let clamped_rel = if is_last_seg {
+                            best_rel_col
+                        } else {
+                            best_rel_col.min(seg_char_len.saturating_sub(1))
+                        };
+                        let target_col = seg.start_char + clamped_rel;
+                        let seg_start_vcol: usize = line_str[..seg.start_byte]
+                            .chars()
+                            .map(char_display_width)
+                            .sum();
+                        let rel_vcol = (click_x / half_char_w).round().max(0.0) as usize;
+                        let target_vcol = seg_start_vcol + rel_vcol;
+                        (target_line, target_col, target_vcol)
+                    };
+
+                    if primary_pressed
+                        && (response.is_pointer_button_down_on() || response.clicked())
+                    {
+                        if let Some(pointer_pos) =
+                            response.interact_pointer_pos().or(pointer_pos_opt)
+                        {
+                            if editor_rect.contains(pointer_pos) {
+                                let (target_line, target_col, target_vcol) =
+                                    pointer_to_buf_pos(self, pointer_pos);
+                                self.prefix = PrefixKey::None;
+                                if mods.alt {
+                                    // Alt+Left Drag (or Ctrl+Alt+Left Drag): rectangular selection
+                                    if mods.shift && self.cur_buf().rect_selection {
+                                        self.cur_buf_mut().update_rect_selection_cursor(
+                                            target_line,
+                                            target_col,
+                                            target_vcol,
+                                        );
+                                    } else {
+                                        self.cur_buf_mut().begin_rect_selection_at(
+                                            target_line,
+                                            target_col,
+                                            target_vcol,
+                                        );
+                                    }
+                                    self.mouse_selecting = true;
+                                } else if mods.shift {
+                                    // Shift+Click: extend normal selection from current cursor/anchor
+                                    self.cur_buf_mut().begin_selection();
+                                    self.cur_buf_mut().set_cursor(target_line, target_col);
+                                    self.mouse_selecting = true;
+                                } else {
+                                    // Plain Left Press: place cursor and arm drag selection anchor
+                                    self.cur_buf_mut().clear_selection();
+                                    self.cur_buf_mut().set_cursor(target_line, target_col);
+                                    self.cur_buf_mut().begin_selection();
+                                    self.mouse_selecting = true;
+                                }
+                                if self.search.open {
+                                    ctx.memory_mut(|m| {
+                                        m.surrender_focus(egui::Id::new(SEARCH_FIND_INPUT_ID));
+                                        m.surrender_focus(egui::Id::new(SEARCH_REPLACE_INPUT_ID));
+                                    });
+                                }
                             }
                         }
+                    }
+
+                    if self.mouse_selecting {
+                        if primary_down {
+                            if let Some(pointer_pos) = pointer_pos_opt.or(hover_pos_opt) {
+                                let (target_line, target_col, target_vcol) =
+                                    pointer_to_buf_pos(self, pointer_pos);
+                                if self.cur_buf().rect_selection {
+                                    self.cur_buf_mut().update_rect_selection_cursor(
+                                        target_line,
+                                        target_col,
+                                        target_vcol,
+                                    );
+                                } else {
+                                    self.cur_buf_mut().set_cursor(target_line, target_col);
+                                }
+                                if pointer_pos.y < editor_rect.min.y
+                                    || pointer_pos.y > editor_rect.max.y
+                                {
+                                    self.need_scroll_to_cursor = true;
+                                }
+                            }
+                        } else {
+                            self.mouse_selecting = false;
+                            if !self.cur_buf().has_selection() {
+                                self.cur_buf_mut().clear_selection();
+                            }
+                        }
+                    }
+
+                    // Switch mouse cursor to I-beam when hovering the text body (excluding gutter)
+                    // or while actively dragging a selection.
+                    let hover_in_editor = response.hovered()
+                        && hover_pos_opt.is_some_and(|p| editor_rect.contains(p));
+                    if self.mouse_selecting || hover_in_editor {
+                        ctx.set_cursor_icon(egui::CursorIcon::Text);
                     }
                 }
 
@@ -5074,9 +5251,10 @@ impl LzEditorApp {
                 let cur_line_now = self.cur_buf().cursor_line;
                 let cur_col_now = self.cur_buf().cursor_col;
                 let active_match_idx = self.search.current_match;
-                // Normalized `(start, end)` selection in (line, char_col), painted in yellow last
+                // Normalized linear or rectangular selection, painted in yellow last
                 // (above search highlights) on every visual row it intersects.
                 let selection = self.cur_buf().selection_range();
+                let rect_selection = self.cur_buf().rect_selection_bounds();
 
                 for vrow_idx in first_vrow..end_vrow {
                     let vr = if word_wrap {
@@ -5341,25 +5519,39 @@ impl LzEditorApp {
                         editor_painter.galley(text_pos, g_active, SEARCH_ACTIVE_FG);
                     }
 
-                    // Range selection: solid PC-98 yellow block with dark-navy glyphs, painted
-                    // LAST so it always wins over search highlights.
-                    if let Some(sel_rect) = selection.and_then(|range| {
-                        Self::selection_rect_for_row(
-                            ui,
-                            &font_id,
-                            range,
+                    // Range or rectangular selection: solid PC-98 yellow block with dark-navy
+                    // glyphs, painted LAST so it always wins over search highlights.
+                    let sel_rect = if let Some(bounds) = rect_selection {
+                        Self::rect_selection_rect_for_row(
+                            bounds,
                             line,
                             &vr,
                             seg_str,
                             text_origin_x,
                             y,
                             self.line_height,
-                            end_x,
                             half_char_w,
-                            ime_byte_in_seg,
-                            preedit_px_w,
                         )
-                    }) {
+                    } else {
+                        selection.and_then(|range| {
+                            Self::selection_rect_for_row(
+                                ui,
+                                &font_id,
+                                range,
+                                line,
+                                &vr,
+                                seg_str,
+                                text_origin_x,
+                                y,
+                                self.line_height,
+                                end_x,
+                                half_char_w,
+                                ime_byte_in_seg,
+                                preedit_px_w,
+                            )
+                        })
+                    };
+                    if let Some(sel_rect) = sel_rect {
                         editor_painter.rect_filled(sel_rect, CornerRadius::ZERO, SELECTION_BG);
                         // Repaint the identical glyph runs, clipped to the block, in dark navy.
                         let sel_painter = editor_painter.with_clip_rect(sel_rect);
@@ -9415,6 +9607,391 @@ mod tests {
                 "Yellow selection highlight should paint with priority over search highlights"
             );
         }
+    }
+
+    #[test]
+    fn test_editor_ibeam_cursor_and_modal_suppression() {
+        let mut app = make_test_app();
+        app.cur_buf_mut().lines = vec!["Hello world".to_string(), "Second line".to_string()];
+        app.cur_buf_mut().set_cursor(0, 0);
+        app.set_word_wrap(false);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let run_with = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| app.run_frame(ctx))
+        };
+
+        // Warm up layout
+        let _ = run_with(&mut app, vec![]);
+
+        // 1. Hover over text body area -> CursorIcon::Text (I-beam)
+        let body_pos = Pos2::new(220.0, 120.0);
+        let out = run_with(&mut app, vec![Event::PointerMoved(body_pos)]);
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "Hovering inside editor text body must switch cursor to I-beam"
+        );
+
+        // 2. Hover over left line-number gutter -> NOT I-beam
+        let gutter_pos = Pos2::new(10.0, 120.0);
+        let out = run_with(&mut app, vec![Event::PointerMoved(gutter_pos)]);
+        assert_ne!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "Hovering over line-number gutter must not show I-beam cursor"
+        );
+
+        // 3. Modal dialog open (About / Settings) suppresses background canvas I-beam cursor
+        app.show_about = true;
+        let out = run_with(&mut app, vec![Event::PointerMoved(body_pos)]);
+        assert_ne!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "Open modal dialog must suppress background canvas I-beam cursor"
+        );
+        app.show_about = false;
+
+        app.open_settings_dialog();
+        let out = run_with(&mut app, vec![Event::PointerMoved(body_pos)]);
+        assert_ne!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "Open settings modal must suppress background canvas I-beam cursor"
+        );
+    }
+
+    #[test]
+    fn test_mouse_drag_selection_and_shift_click_extension() {
+        let mut app = make_test_app();
+        app.cur_buf_mut().lines = vec![
+            "Hello World 12345".to_string(),
+            "日本語テスト行".to_string(),
+            "Third line here".to_string(),
+        ];
+        app.cur_buf_mut().set_cursor(0, 0);
+        app.set_word_wrap(false);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let run_with = |app: &mut LzEditorApp, events: Vec<Event>, mods: egui::Modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                modifiers: mods,
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| app.run_frame(ctx))
+        };
+
+        // Warm up layout
+        let _ = run_with(&mut app, vec![], egui::Modifiers::NONE);
+
+        // Editor canvas starts below menu bar + tab/header (~56..70px); use y well inside row 0
+        // Measure exact y for row 0 by finding first painted text or using known layout:
+        // Move pointer to left side of row 0 text body, press, drag right & down to row 1, release.
+        let p_start = Pos2::new(72.0, 72.0);
+        let p_drag = Pos2::new(260.0, 72.0 + app.line_height);
+
+        // Frame 1: Move & press left button
+        let _ = run_with(
+            &mut app,
+            vec![
+                Event::PointerMoved(p_start),
+                Event::PointerButton {
+                    pos: p_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.mouse_selecting);
+
+        // Frame 2: Drag to row 1 -> active mouse drag selection + I-beam cursor + yellow highlight
+        let out_drag = run_with(
+            &mut app,
+            vec![Event::PointerMoved(p_drag)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.mouse_selecting);
+        assert_eq!(out_drag.platform_output.cursor_icon, egui::CursorIcon::Text);
+        assert!(app.cur_buf().has_selection());
+        assert!(!app.cur_buf().rect_selection);
+        let dragged_text = app.cur_buf().selected_text().unwrap();
+        assert!(
+            dragged_text.contains('\n'),
+            "Dragging from row 0 to row 1 should produce multi-line selection, got: {dragged_text:?}"
+        );
+        let yellow_rects = out_drag
+            .shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == SELECTION_BG))
+            .count();
+        assert!(
+            yellow_rects >= 2,
+            "Expected yellow SELECTION_BG highlight rects across dragged rows, got {yellow_rects}"
+        );
+
+        // Frame 3: Release left button -> selection remains active, mouse_selecting clears
+        let _ = run_with(
+            &mut app,
+            vec![Event::PointerButton {
+                pos: p_drag,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert!(!app.mouse_selecting);
+        assert!(app.cur_buf().has_selection());
+        let anchor_after_drag = app.cur_buf().selection_anchor;
+
+        // Frame 4: Shift+Click on row 2 -> extends selection from same anchor
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let p_row2 = Pos2::new(260.0, 72.0 + app.line_height * 2.0);
+        let _ = run_with(
+            &mut app,
+            vec![
+                Event::PointerMoved(p_row2),
+                Event::PointerButton {
+                    pos: p_row2,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: shift,
+                },
+            ],
+            shift,
+        );
+        let _ = run_with(
+            &mut app,
+            vec![Event::PointerButton {
+                pos: p_row2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            }],
+            shift,
+        );
+        assert_eq!(app.cur_buf().selection_anchor, anchor_after_drag);
+        assert_eq!(app.cur_buf().cursor_line, 2);
+        let extended = app.cur_buf().selected_text().unwrap();
+        assert!(
+            extended.matches('\n').count() >= 2,
+            "Shift+Click on row 2 should extend selection across 3 lines, got: {extended:?}"
+        );
+
+        // Frame 5: Plain click (press + release at same point) -> clears selection
+        let _ = run_with(
+            &mut app,
+            vec![
+                Event::PointerMoved(p_start),
+                Event::PointerButton {
+                    pos: p_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: p_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert!(!app.cur_buf().has_selection());
+        assert_eq!(app.cur_buf().selection_anchor, None);
+    }
+
+    #[test]
+    fn test_rectangular_selection_alt_drag_ctrl_alt_drag_and_alt_shift_arrows() {
+        let mut app = make_test_app();
+        let original = vec![
+            "> 日本語テスト行".to_string(),
+            "> ASCII quote line".to_string(),
+            "".to_string(),
+            "> 混在ABC123".to_string(),
+        ];
+        app.cur_buf_mut().lines = original.clone();
+        app.cur_buf_mut().set_cursor(0, 0);
+        app.set_word_wrap(false);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let send = |app: &mut LzEditorApp, events: Vec<Event>, mods: egui::Modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                modifiers: mods,
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| app.run_frame(ctx))
+        };
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Warm up focus & layout
+        let _ = send(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = send(&mut app, vec![], egui::Modifiers::NONE);
+
+        // 1. Alt+Shift+Arrow rectangular selection of leading "> " (cols 0..2 across all 4 lines)
+        let alt_shift = egui::Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = send(&mut app, vec![key_ev(Key::ArrowRight, alt_shift)], alt_shift);
+        }
+        for _ in 0..3 {
+            let _ = send(&mut app, vec![key_ev(Key::ArrowDown, alt_shift)], alt_shift);
+        }
+        assert!(app.cur_buf().rect_selection);
+        assert_eq!(app.cur_buf().rect_selection_bounds(), Some((0, 3, 0, 2)));
+        assert_eq!(
+            app.cur_buf().selected_text().as_deref(),
+            Some("> \n> \n\n> ")
+        );
+
+        // Render and confirm 4 aligned yellow selection rectangles with identical x0..x1
+        let out_rect = send(&mut app, vec![], egui::Modifiers::NONE);
+        let sel_rects: Vec<Rect> = out_rect
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == SELECTION_BG => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sel_rects.len(),
+            4,
+            "Expected 4 yellow rectangular selection rows (including empty line), got {}",
+            sel_rects.len()
+        );
+        for r in &sel_rects[1..] {
+            assert!((r.min.x - sel_rects[0].min.x).abs() < 0.01);
+            assert!((r.max.x - sel_rects[0].max.x).abs() < 0.01);
+        }
+
+        // 2. Ctrl+C copies rectangular column text joined by '\n'
+        let _ = send(&mut app, vec![Event::Copy], egui::Modifiers::CTRL);
+        assert_eq!(app.internal_clipboard, "> \n> \n\n> ");
+        assert_eq!(app.cur_buf().lines, original);
+
+        // 3. Ctrl+X cuts "> " from all mixed-width lines in 1 Undo step
+        let _ = send(&mut app, vec![Event::Cut], egui::Modifiers::CTRL);
+        assert_eq!(app.internal_clipboard, "> \n> \n\n> ");
+        assert!(!app.cur_buf().rect_selection);
+        assert_eq!(
+            app.cur_buf().lines,
+            vec![
+                "日本語テスト行".to_string(),
+                "ASCII quote line".to_string(),
+                "".to_string(),
+                "混在ABC123".to_string(),
+            ]
+        );
+
+        // Single Undo restores all 4 original lines!
+        assert!(app.cur_buf_mut().undo());
+        assert_eq!(app.cur_buf().lines, original);
+
+        // 4. Alt+Left Drag enters rectangular selection mode
+        let alt_mod = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let p0 = Pos2::new(72.0, 72.0);
+        let p1 = Pos2::new(120.0, 72.0 + app.line_height * 3.0);
+        let _ = send(
+            &mut app,
+            vec![
+                Event::PointerMoved(p0),
+                Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt_mod,
+                },
+            ],
+            alt_mod,
+        );
+        let _ = send(&mut app, vec![Event::PointerMoved(p1)], alt_mod);
+        let _ = send(
+            &mut app,
+            vec![Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: alt_mod,
+            }],
+            alt_mod,
+        );
+        assert!(app.cur_buf().rect_selection);
+        assert!(app.cur_buf().rect_selection_bounds().is_some());
+
+        // Delete key bulk-deletes the Alt-dragged box and single Undo restores it
+        let _ = send(
+            &mut app,
+            vec![key_ev(Key::Delete, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(!app.cur_buf().rect_selection);
+        assert_ne!(app.cur_buf().lines, original);
+        assert!(app.cur_buf_mut().undo());
+        assert_eq!(app.cur_buf().lines, original);
+
+        // 5. Ctrl+Alt+Left Drag also enters rectangular selection mode (Linux WM-safe fallback)
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let _ = send(
+            &mut app,
+            vec![
+                Event::PointerMoved(p0),
+                Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: ctrl_alt,
+                },
+            ],
+            ctrl_alt,
+        );
+        let _ = send(&mut app, vec![Event::PointerMoved(p1)], ctrl_alt);
+        let _ = send(
+            &mut app,
+            vec![Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl_alt,
+            }],
+            ctrl_alt,
+        );
+        assert!(app.cur_buf().rect_selection);
+        assert!(app.cur_buf().rect_selection_bounds().is_some());
     }
 }
 
