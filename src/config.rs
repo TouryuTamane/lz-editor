@@ -132,10 +132,11 @@ pub fn sanitize_font_size(size: f32) -> f32 {
     size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE).round()
 }
 
-// --- Display Option Defaults ---
+// --- Display & Behavior Option Defaults ---
 pub const DEFAULT_SHOW_NEWLINE: bool = true;
 pub const DEFAULT_SHOW_WHITESPACE: bool = true;
 pub const DEFAULT_WORD_WRAP: bool = false;
+pub const DEFAULT_RESIDENT_MODE: bool = false;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
@@ -145,6 +146,7 @@ pub struct AppConfig {
     pub show_newline: bool,
     pub show_whitespace: bool,
     pub word_wrap: bool,
+    pub resident_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -156,6 +158,7 @@ impl Default for AppConfig {
             show_newline: DEFAULT_SHOW_NEWLINE,
             show_whitespace: DEFAULT_SHOW_WHITESPACE,
             word_wrap: DEFAULT_WORD_WRAP,
+            resident_mode: DEFAULT_RESIDENT_MODE,
         }
     }
 }
@@ -238,6 +241,7 @@ impl AppConfig {
              show_newline = {}\n\
              show_whitespace = {}\n\
              word_wrap = {}\n\
+             resident_mode = {}\n\
              \n\
              [window]\n\
              cols = {}\n\
@@ -246,6 +250,7 @@ impl AppConfig {
             s.show_newline,
             s.show_whitespace,
             s.word_wrap,
+            s.resident_mode,
             s.window_cols,
             s.window_rows
         )
@@ -289,6 +294,11 @@ impl AppConfig {
                 ("" | "editor" | "display", "word_wrap") => {
                     if let Ok(v) = val.parse::<bool>() {
                         cfg.word_wrap = v;
+                    }
+                }
+                ("" | "editor" | "tsr" | "app", "resident_mode" | "tsr_mode") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.resident_mode = v;
                     }
                 }
                 ("" | "window", "cols" | "window_cols") => {
@@ -343,12 +353,14 @@ mod tests {
         assert!(cfg.show_newline);
         assert!(cfg.show_whitespace);
         assert!(!cfg.word_wrap);
+        assert!(!cfg.resident_mode);
 
         let toml = cfg.to_toml();
         assert!(toml.contains("base_font_size = 16.0"));
         assert!(toml.contains("show_newline = true"));
         assert!(toml.contains("show_whitespace = true"));
         assert!(toml.contains("word_wrap = false"));
+        assert!(toml.contains("resident_mode = false"));
         assert!(toml.contains("cols = 80"));
         assert!(toml.contains("rows = 24"));
 
@@ -365,6 +377,7 @@ mod tests {
             show_newline = false
             show_whitespace = false
             word_wrap = true
+            resident_mode = true
             unknown_key = "ignored"
 
             [window]
@@ -379,6 +392,7 @@ mod tests {
         assert!(!cfg.show_newline);
         assert!(!cfg.show_whitespace);
         assert!(cfg.word_wrap);
+        assert!(cfg.resident_mode);
         assert_eq!(cfg.window_cols, 120);
         assert_eq!(cfg.window_rows, 40);
 
@@ -392,6 +406,7 @@ mod tests {
         assert!(clamped.show_newline);
         assert!(clamped.show_whitespace);
         assert!(!clamped.word_wrap);
+        assert!(!clamped.resident_mode);
 
         let too_small = "[editor]\nbase_font_size = 1.0\n";
         assert_eq!(AppConfig::from_toml(too_small).base_font_size, MIN_FONT_SIZE);
@@ -413,6 +428,7 @@ mod tests {
             show_newline: false,
             show_whitespace: true,
             word_wrap: true,
+            resident_mode: true,
         };
         custom.save_to_path(&path).expect("save_to_path should succeed");
         assert!(path.exists());

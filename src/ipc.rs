@@ -1,0 +1,392 @@
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcCommand {
+    Open(PathBuf),
+    Show,
+    Toggle,
+}
+
+impl IpcCommand {
+    pub fn to_wire_line(&self) -> String {
+        match self {
+            IpcCommand::Open(path) => format!("OPEN {}", path.to_string_lossy()),
+            IpcCommand::Show => "SHOW".to_string(),
+            IpcCommand::Toggle => "TOGGLE".to_string(),
+        }
+    }
+
+    pub fn parse_wire_line(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("SHOW") {
+            return Some(IpcCommand::Show);
+        }
+        if trimmed.eq_ignore_ascii_case("TOGGLE") {
+            return Some(IpcCommand::Toggle);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("OPEN ")
+            .or_else(|| trimmed.strip_prefix("open "))
+        {
+            let path_str = rest.trim();
+            if !path_str.is_empty() {
+                return Some(IpcCommand::Open(PathBuf::from(path_str)));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    pub daemon: bool,
+    pub toggle: bool,
+    pub show_help: bool,
+    pub show_version: bool,
+    pub files: Vec<PathBuf>,
+}
+
+impl CliArgs {
+    pub fn parse<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Self::default();
+        let mut positional_only = false;
+
+        for raw in args {
+            let arg = raw.as_ref();
+            if positional_only {
+                parsed.files.push(PathBuf::from(arg));
+                continue;
+            }
+            match arg {
+                "--" => positional_only = true,
+                "-z" | "--daemon" => parsed.daemon = true,
+                "--toggle" => parsed.toggle = true,
+                "-h" | "--help" => parsed.show_help = true,
+                "-V" | "--version" => parsed.show_version = true,
+                other => {
+                    parsed.files.push(PathBuf::from(other));
+                }
+            }
+        }
+        parsed
+    }
+
+    /// Build the IPC commands to forward when another `lz` instance is already running.
+    pub fn to_ipc_commands(&self, cwd: Option<&Path>) -> Vec<IpcCommand> {
+        let mut cmds = Vec::new();
+        for f in &self.files {
+            let resolved = if f.is_absolute() {
+                f.clone()
+            } else if let Some(base) = cwd {
+                base.join(f)
+            } else {
+                f.clone()
+            };
+            cmds.push(IpcCommand::Open(resolved));
+        }
+
+        if self.toggle {
+            cmds.push(IpcCommand::Toggle);
+        } else if !self.daemon {
+            cmds.push(IpcCommand::Show);
+        }
+        cmds
+    }
+}
+
+pub fn cli_help_text() -> String {
+    format!(
+        "LZ Editor v{}\n\
+         \n\
+         Usage:\n\
+         \x20 lz [OPTIONS] [FILE...]\n\
+         \n\
+         Options:\n\
+         \x20 -z, --daemon   Start hidden in background TSR resident mode\n\
+         \x20 --toggle       Toggle window visibility if running, or launch normally\n\
+         \x20 -h, --help     Show this help message and exit\n\
+         \x20 -V, --version  Show version information and exit\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Resolve the per-user Unix domain socket path:
+/// `$XDG_RUNTIME_DIR/lz-editor.sock` when available, otherwise `/tmp/lz-editor-$USER.sock`.
+pub fn default_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let dir = PathBuf::from(runtime_dir);
+        if !dir.as_os_str().is_empty() && dir.is_dir() {
+            return dir.join("lz-editor.sock");
+        }
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "user".to_string());
+    let safe_user: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    PathBuf::from(format!("/tmp/lz-editor-{safe_user}.sock"))
+}
+
+/// Try to connect to an existing `lz` instance and forward `commands`.
+/// Returns `Ok(true)` if an existing instance accepted the connection,
+/// `Ok(false)` if no live instance is listening on `socket_path`.
+pub fn try_send_commands(socket_path: &Path, commands: &[IpcCommand]) -> io::Result<bool> {
+    let mut stream = match UnixStream::connect(socket_path) {
+        Ok(s) => s,
+        Err(e) => match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => return Ok(false),
+            _ => return Ok(false),
+        },
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    for cmd in commands {
+        writeln!(stream, "{}", cmd.to_wire_line())?;
+    }
+    stream.flush()?;
+    Ok(true)
+}
+
+/// Bound Unix domain socket waiting to be handed off to the app's background listener thread.
+pub struct BoundIpcListener {
+    socket_path: PathBuf,
+    listener: UnixListener,
+}
+
+impl BoundIpcListener {
+    /// Bind a new listener at `socket_path`, removing any stale socket file first.
+    pub fn bind(socket_path: PathBuf) -> io::Result<Self> {
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            socket_path,
+            listener,
+        })
+    }
+
+    /// Spawn a lightweight background thread that reads commands and notifies `on_message`.
+    pub fn spawn<F>(self, on_message: F) -> IpcHandle
+    where
+        F: Fn() + Send + 'static,
+    {
+        let (tx, rx): (Sender<IpcCommand>, Receiver<IpcCommand>) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let socket_path = self.socket_path;
+        let listener = self.listener;
+
+        thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let reader = BufReader::new(stream);
+                        let mut received_any = false;
+                        for line in reader.lines().map_while(Result::ok) {
+                            if let Some(cmd) = IpcCommand::parse_wire_line(&line) {
+                                if tx.send(cmd).is_ok() {
+                                    received_any = true;
+                                }
+                            }
+                        }
+                        if received_any {
+                            on_message();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+
+        IpcHandle {
+            socket_path,
+            rx,
+            stop,
+        }
+    }
+}
+
+/// Active IPC receiver handle owned by `LzEditorApp`. Removes the socket file on drop.
+pub struct IpcHandle {
+    socket_path: PathBuf,
+    rx: Receiver<IpcCommand>,
+    stop: Arc<AtomicBool>,
+}
+
+impl IpcHandle {
+    pub fn try_recv(&self) -> Option<IpcCommand> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for IpcHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ipc_command_wire_roundtrip_and_parsing() {
+        let open_cmd = IpcCommand::Open(PathBuf::from("/tmp/hello world/test.md"));
+        assert_eq!(open_cmd.to_wire_line(), "OPEN /tmp/hello world/test.md");
+        assert_eq!(
+            IpcCommand::parse_wire_line(&open_cmd.to_wire_line()),
+            Some(open_cmd)
+        );
+
+        assert_eq!(IpcCommand::parse_wire_line("SHOW"), Some(IpcCommand::Show));
+        assert_eq!(
+            IpcCommand::parse_wire_line("  show \r\n"),
+            Some(IpcCommand::Show)
+        );
+        assert_eq!(
+            IpcCommand::parse_wire_line("TOGGLE"),
+            Some(IpcCommand::Toggle)
+        );
+        assert_eq!(
+            IpcCommand::parse_wire_line("open /etc/hosts"),
+            Some(IpcCommand::Open(PathBuf::from("/etc/hosts")))
+        );
+        assert_eq!(IpcCommand::parse_wire_line("OPEN   "), None);
+        assert_eq!(IpcCommand::parse_wire_line(""), None);
+        assert_eq!(IpcCommand::parse_wire_line("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_cli_args_parsing_and_ipc_forwarding() {
+        let args = CliArgs::parse(["-z", "notes.md"]);
+        assert!(args.daemon);
+        assert!(!args.toggle);
+        assert_eq!(args.files, vec![PathBuf::from("notes.md")]);
+        assert_eq!(
+            args.to_ipc_commands(Some(Path::new("/home/test"))),
+            vec![IpcCommand::Open(PathBuf::from("/home/test/notes.md"))]
+        );
+
+        let toggle_args = CliArgs::parse(["--toggle"]);
+        assert!(toggle_args.toggle);
+        assert!(!toggle_args.daemon);
+        assert_eq!(
+            toggle_args.to_ipc_commands(None),
+            vec![IpcCommand::Toggle]
+        );
+
+        let normal_args = CliArgs::parse(["--daemon", "--toggle", "/abs/a.txt"]);
+        assert!(normal_args.daemon);
+        assert!(normal_args.toggle);
+        assert_eq!(
+            normal_args.to_ipc_commands(Some(Path::new("/work"))),
+            vec![
+                IpcCommand::Open(PathBuf::from("/abs/a.txt")),
+                IpcCommand::Toggle
+            ]
+        );
+
+        let plain = CliArgs::parse(["file.rs"]);
+        assert_eq!(
+            plain.to_ipc_commands(Some(Path::new("/work"))),
+            vec![
+                IpcCommand::Open(PathBuf::from("/work/file.rs")),
+                IpcCommand::Show
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unix_socket_send_and_receive() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "lz-editor-ipc-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // Before bind, try_send_commands returns Ok(false)
+        assert!(!try_send_commands(&sock_path, &[IpcCommand::Show]).unwrap());
+
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_bg = Arc::clone(&notified);
+        let bound = BoundIpcListener::bind(sock_path.clone()).unwrap();
+        let handle = bound.spawn(move || {
+            notified_bg.store(true, Ordering::SeqCst);
+        });
+
+        let sent = try_send_commands(
+            &sock_path,
+            &[
+                IpcCommand::Open(PathBuf::from("/tmp/sample.rs")),
+                IpcCommand::Toggle,
+            ],
+        )
+        .unwrap();
+        assert!(sent);
+
+        // Wait briefly for the background thread to deliver commands
+        let mut received = Vec::new();
+        for _ in 0..40 {
+            while let Some(cmd) = handle.try_recv() {
+                received.push(cmd);
+            }
+            if received.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                IpcCommand::Open(PathBuf::from("/tmp/sample.rs")),
+                IpcCommand::Toggle
+            ]
+        );
+        assert!(notified.load(Ordering::SeqCst));
+
+        drop(handle);
+        assert!(!sock_path.exists());
+    }
+}

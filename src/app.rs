@@ -14,7 +14,9 @@ use crate::filer::{
     copy_entry, create_dir, create_file, delete_entry, format_size, move_entry, rename_entry,
     ActivePane, FileEntry, FilerState,
 };
+use crate::ipc::{BoundIpcListener, IpcCommand, IpcHandle};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
+use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke,
@@ -195,8 +197,10 @@ enum MenuAction {
     SaveFile,
     SaveAs,
     CloseBuffer,
+    Print,
     ToggleFiler,
     Quit,
+    ForceQuit,
     // Edit
     Undo,
     Redo,
@@ -273,6 +277,10 @@ enum FilerModal {
         name: String,
     },
     ConfirmQuit,
+    PrintDialog {
+        mode_markdown: bool,
+        show_line_numbers: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,14 +419,22 @@ pub struct LzEditorApp {
     inline_prompt: Option<InlinePathPrompt>,
     filer_modal: Option<FilerModal>,
     search: SearchState,
+
+    // Single-instance IPC & TSR resident mode state
+    ipc_handle: Option<IpcHandle>,
+    session_resident: bool,
+    window_visible: bool,
 }
 
 impl LzEditorApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_file: Option<PathBuf>,
+        initial_files: Vec<PathBuf>,
         mut config: AppConfig,
         font_defs: egui::FontDefinitions,
+        bound_ipc: Option<BoundIpcListener>,
+        force_resident: bool,
+        start_hidden: bool,
     ) -> Self {
         config.sanitize();
         cc.egui_ctx.set_fonts(font_defs);
@@ -429,18 +445,26 @@ impl LzEditorApp {
             o.zoom_with_keyboard = false;
         });
 
+        let ipc_ctx = cc.egui_ctx.clone();
+        let ipc_handle = bound_ipc.map(|listener| {
+            listener.spawn(move || {
+                ipc_ctx.request_repaint();
+            })
+        });
+
         let mut status_message = String::from(
-            "VZ互換: ^E/^S/^D/^X移動  ^Q^F検索  ^Q^A置換  ^L連続検索  ESCファイラー  F1ヘルプ",
+            "VZ互換: ^E/^S/^D/^X移動  ^Q^F検索  ^Q^A置換  ^Q P印刷  ^Q Q終了  ESCファイラー  F1ヘルプ",
         );
         let mut initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-        let initial_buffer = if let Some(path) = initial_file {
+        let mut buffers: Vec<BufferSlot> = Vec::new();
+        for path in initial_files {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() && parent.exists() {
                     initial_dir = parent.to_path_buf();
                 }
             }
-            match TextBuffer::from_file(&path) {
+            let buf = match TextBuffer::from_file(&path) {
                 Ok(buf) => {
                     status_message = format!("読み込みました: {}", path.display());
                     buf
@@ -456,10 +480,12 @@ impl LzEditorApp {
                         TextBuffer::new()
                     }
                 }
-            }
-        } else {
-            TextBuffer::new()
-        };
+            };
+            buffers.push(BufferSlot::new(buf));
+        }
+        if buffers.is_empty() {
+            buffers.push(BufferSlot::new(TextBuffer::new()));
+        }
 
         let base_font = config.base_font_size;
         let cols_str = config.window_cols.to_string();
@@ -470,7 +496,7 @@ impl LzEditorApp {
 
         Self {
             mode: AppMode::Editor,
-            buffers: vec![BufferSlot::new(initial_buffer)],
+            buffers,
             active_buf: 0,
             filer: FilerState::new(initial_dir),
             prefix: PrefixKey::None,
@@ -505,6 +531,9 @@ impl LzEditorApp {
             inline_prompt: None,
             filer_modal: None,
             search: SearchState::new(),
+            ipc_handle,
+            session_resident: force_resident,
+            window_visible: !start_hidden,
         }
     }
 
@@ -662,6 +691,28 @@ impl LzEditorApp {
         self.status_message = format!(
             "右端折り返し表示: {}",
             if enabled { "ON" } else { "OFF" }
+        );
+    }
+
+    fn is_resident_mode(&self) -> bool {
+        self.config.resident_mode || self.session_resident
+    }
+
+    fn set_resident_mode(&mut self, enabled: bool) {
+        if !enabled {
+            self.session_resident = false;
+        }
+        if self.config.resident_mode != enabled {
+            self.config.resident_mode = enabled;
+            self.save_config();
+        }
+        self.status_message = format!(
+            "常駐モード (TSR): {}",
+            if enabled {
+                "ON (^Q Q / × で非表示待機、^Q X で完全終了)"
+            } else {
+                "OFF"
+            }
         );
     }
 
@@ -1136,15 +1187,25 @@ impl LzEditorApp {
     // --- Dynamic Window Title & OS Close Guard ---
 
     fn compute_window_title(&self) -> String {
+        let tsr_suffix = if self.is_resident_mode() {
+            " [常駐]"
+        } else {
+            ""
+        };
         match self.mode {
             AppMode::Editor => {
                 let buf = self.cur_buf();
                 let dirty_prefix = if buf.dirty { "*" } else { "" };
-                format!("{}{} - LZ Editor", dirty_prefix, buf.display_name())
+                format!(
+                    "{}{} - LZ Editor{}",
+                    dirty_prefix,
+                    buf.display_name(),
+                    tsr_suffix
+                )
             }
             AppMode::Filer => {
                 let dir = self.filer.active_pane().current_dir.display();
-                format!("[2画面ファイラー] {} - LZ Editor", dir)
+                format!("[2画面ファイラー] {} - LZ Editor{}", dir, tsr_suffix)
             }
         }
     }
@@ -1164,11 +1225,68 @@ impl LzEditorApp {
         }
     }
 
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.open_menu = None;
+        self.show_help = false;
+        self.show_about = false;
+        self.show_settings = false;
+        self.prefix = PrefixKey::None;
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn handle_ipc_command(&mut self, ctx: &egui::Context, cmd: IpcCommand) {
+        match cmd {
+            IpcCommand::Open(path) => {
+                self.open_file_in_buffer(path);
+                self.mode = AppMode::Editor;
+            }
+            IpcCommand::Show => {
+                self.show_window(ctx);
+            }
+            IpcCommand::Toggle => {
+                if self.window_visible {
+                    self.hide_window(ctx);
+                } else {
+                    self.show_window(ctx);
+                }
+            }
+        }
+    }
+
+    fn poll_ipc(&mut self, ctx: &egui::Context) {
+        let mut pending = Vec::new();
+        if let Some(handle) = &self.ipc_handle {
+            while let Some(cmd) = handle.try_recv() {
+                pending.push(cmd);
+            }
+        }
+        for cmd in pending {
+            self.handle_ipc_command(ctx, cmd);
+        }
+    }
+
     fn handle_viewport_close_request(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.allow_close || !self.has_any_dirty_buffer() {
+        if self.allow_close {
+            return;
+        }
+        // In TSR resident mode, clicking the window X button hides the window instead of exiting.
+        if self.is_resident_mode() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+            return;
+        }
+        if !self.has_any_dirty_buffer() {
             return;
         }
         // Hold window closure and present PC-98 confirmation dialog listing unsaved buffers.
@@ -1383,16 +1501,33 @@ impl LzEditorApp {
         }
     }
 
-    /// `^Q Q`（通常終了）のエントリポイント。
-    /// 将来の常駐モード実装時は、この関数をウィンドウ隠蔽（hide）動作へ差し替える。
+    /// `^Q Q`（通常終了 / 常駐時はウィンドウ非表示）のエントリポイント。
     fn request_soft_quit(&mut self, ctx: &egui::Context) {
-        self.request_quit(ctx);
+        if self.is_resident_mode() {
+            self.hide_window(ctx);
+        } else {
+            self.request_quit(ctx);
+        }
     }
 
     /// `^Q X`（完全終了）のエントリポイント。
-    /// 常駐モード実装後も、未保存確認モーダル経由でアプリケーションを完全終了する。
+    /// 常駐モード時も、未保存確認モーダル経由でアプリケーションを完全終了する。
     fn request_force_quit(&mut self, ctx: &egui::Context) {
         self.request_quit(ctx);
+    }
+
+    /// `^Q P` / メニュー「印刷...」で印刷モード選択モーダルを開く。
+    fn open_print_dialog(&mut self) {
+        self.open_menu = None;
+        self.show_help = false;
+        self.show_about = false;
+        self.show_settings = false;
+        self.prefix = PrefixKey::None;
+        let prefer_md = self.cur_buf().is_markdown() || self.cur_slot().markdown_view;
+        self.filer_modal = Some(FilerModal::PrintDialog {
+            mode_markdown: prefer_md,
+            show_line_numbers: true,
+        });
     }
 
     // --- Clipboard & Edit Menu Helpers ---
@@ -1896,6 +2031,12 @@ impl LzEditorApp {
                     action: MenuAction::CloseBuffer,
                     enabled: true,
                 },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("印刷..."),
+                    shortcut: "^Q P",
+                    action: MenuAction::Print,
+                    enabled: true,
+                },
                 MenuEntry::Separator,
                 MenuEntry::Item {
                     label: Cow::Borrowed(if in_editor {
@@ -1909,9 +2050,19 @@ impl LzEditorApp {
                 },
                 MenuEntry::Separator,
                 MenuEntry::Item {
-                    label: Cow::Borrowed("終了"),
-                    shortcut: "^Q Q / ^Q X",
+                    label: Cow::Borrowed(if self.is_resident_mode() {
+                        "ウィンドウを隠す（常駐待機）"
+                    } else {
+                        "終了"
+                    }),
+                    shortcut: "^Q Q",
                     action: MenuAction::Quit,
+                    enabled: true,
+                },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("完全終了"),
+                    shortcut: "^Q X",
+                    action: MenuAction::ForceQuit,
                     enabled: true,
                 },
             ],
@@ -2149,11 +2300,13 @@ impl LzEditorApp {
             MenuAction::SaveFile => self.trigger_save(),
             MenuAction::SaveAs => self.trigger_save_as(),
             MenuAction::CloseBuffer => self.close_current_buffer(),
+            MenuAction::Print => self.open_print_dialog(),
             MenuAction::ToggleFiler => match self.mode {
                 AppMode::Editor => self.enter_filer(),
                 AppMode::Filer => self.enter_editor(),
             },
-            MenuAction::Quit => self.request_quit(ctx),
+            MenuAction::Quit => self.request_soft_quit(ctx),
+            MenuAction::ForceQuit => self.request_force_quit(ctx),
             MenuAction::Undo => self.menu_undo(),
             MenuAction::Redo => self.menu_redo(),
             MenuAction::Cut => self.menu_cut(ctx),
@@ -2500,6 +2653,7 @@ impl LzEditorApp {
                     Key::Q => self.request_soft_quit(ctx),
                     Key::X => self.request_force_quit(ctx),
                     Key::C if !ctrl => self.close_current_buffer(),
+                    Key::P => self.open_print_dialog(),
                     Key::F => self.open_search_bar(false),
                     Key::A => self.open_search_bar(true),
                     Key::Escape => {
@@ -2517,7 +2671,7 @@ impl LzEditorApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Q)) {
             self.prefix = PrefixKey::CtrlQ;
             self.status_message =
-                "^Q-  [Q:終了  X:完全終了  C:閉じる  F:検索  A:置換  ESC:取消]".to_string();
+                "^Q-  [Q:終了  X:完全終了  C:閉じる  P:印刷  F:検索  A:置換  ESC:取消]".to_string();
             return;
         }
 
@@ -2719,6 +2873,10 @@ impl LzEditorApp {
                                 }
                                 Key::C if !ctrl => {
                                     self.close_current_buffer();
+                                    return;
+                                }
+                                Key::P => {
+                                    self.open_print_dialog();
                                     return;
                                 }
                                 Key::C => {
@@ -3021,7 +3179,7 @@ impl LzEditorApp {
                             Key::Q => {
                                 self.prefix = PrefixKey::CtrlQ;
                                 self.status_message =
-                                    "^Q-  [Q:終了  X:完全終了  C:閉じる  F:検索  A:置換  S:行頭  D:行末  R:先頭  ^C:末尾  ESC:取消]"
+                                    "^Q-  [Q:終了  X:完全終了  C:閉じる  P:印刷  F:検索  A:置換  S:行頭  D:行末  R:先頭  ^C:末尾  ESC:取消]"
                                         .to_string();
                                 true
                             }
@@ -3191,6 +3349,10 @@ impl LzEditorApp {
                                 self.close_current_buffer();
                                 return;
                             }
+                            Key::P => {
+                                self.open_print_dialog();
+                                return;
+                            }
                             Key::Escape => {
                                 self.status_message = "コマンドをキャンセルしました".to_string();
                             }
@@ -3244,7 +3406,7 @@ impl LzEditorApp {
                             Key::Q => {
                                 self.prefix = PrefixKey::CtrlQ;
                                 self.status_message =
-                                    "^Q-  [Q:終了  X:完全終了  C:バッファ閉じる  ESC:取消]"
+                                    "^Q-  [Q:終了  X:完全終了  C:バッファ閉じる  P:印刷  ESC:取消]"
                                         .to_string();
                             }
                             Key::E => self.filer.active_pane_mut().move_up(),
@@ -6347,29 +6509,40 @@ impl LzEditorApp {
             .show(ctx, |ui| {
                 let rows: &[(&str, &str)] = match self.mode {
                     AppMode::Editor => &[
-                        ("Ctrl+E / S / D / X", "ダイヤモンドカーソル移動 (ビュー時は上下スクロール)"),
-                        ("Ctrl+A / F7 / F8", "単語単位の左・右移動"),
-                        ("Ctrl+Q+S / Ctrl+Q+D", "行頭・行末移動 (Home / End も可)"),
-                        ("Ctrl+Q+R / Ctrl+Q+Ctrl+C", "ファイル先頭・末尾移動"),
-                        ("Ctrl+Q+F / Ctrl+F", "検索バーを表示 (Enterで次を検索 / Shift+Enterで前)"),
+                        ("Ctrl+E / S / D / X", "ダイヤモンドカーソル移動 (ビュー時は上下スクロール / 選択時は^X切取)"),
+                        ("Shift + 矢印 / Home / End / PgUp / PgDn", "通常範囲選択 (黄色ハイライト)"),
+                        ("左ドラッグ / Shift + クリック", "マウスドラッグ範囲選択 / 範囲拡張"),
+                        ("Alt + 左ドラッグ (Ctrl+Alt + ドラッグ)", "矩形選択（ボックス選択・表示カラム基準）"),
+                        ("Alt + Shift + ↑/↓/←/→", "キーボードによる矩形選択（ボックス選択）"),
+                        ("Ctrl+Shift+← / →", "単語単位の範囲選択"),
+                        ("Ctrl+C / Ctrl+X / Ctrl+V", "選択範囲のコピー / 切り取り / 貼り付け (通常・矩形対応)"),
+                        ("Ctrl+A / Ctrl+← / Ctrl+→ / F7 / F8", "単語単位の左・右移動"),
+                        ("Ctrl+Q → S / D (F4 / F5 / Home / End)", "行頭・行末移動"),
+                        ("Ctrl+Q → R / Ctrl+Home", "ファイル先頭移動"),
+                        ("Ctrl+Q → Ctrl+C / Ctrl+End", "ファイル末尾移動"),
+                        ("Ctrl+R / PageUp / PageDown", "ページ上下スクロール"),
+                        ("Ctrl+Q → F / Ctrl+F", "検索バーを表示 (Enter:次 / Shift+Enter:前 / ESC:閉じる)"),
                         ("Ctrl+L / Ctrl+Shift+L", "連続検索 (次を検索 / 前を検索)"),
-                        ("Ctrl+Q+A / Ctrl+H", "検索・置換バーを表示 (1件置換 / 全置換)"),
-                        ("Ctrl+Y", "現在行の削除"),
-                        ("Ctrl+G / Delete", "カーソル位置の1文字削除"),
-                        ("BackSpace", "前1文字削除"),
+                        ("Ctrl+Q → A / Ctrl+H", "検索・置換バーを表示 (Enter:1件置換 / Ctrl+Enter:全置換)"),
+                        ("Ctrl+Y / F6", "現在行の削除"),
+                        ("Ctrl+G / Delete / BackSpace", "1文字削除 (選択中は範囲・矩形一括削除)"),
+                        ("F2 / F3", "新規バッファ作成 / ファイルを開く"),
                         ("Ctrl+W / Ctrl+Shift+W", "複数バッファ（裏画面）切替"),
-                        ("Ctrl+P / Ctrl+K+V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
+                        ("Ctrl+P / Ctrl+K → V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
-                        ("Ctrl+K+D / F10", "上書き保存 / 保存ダイアログ"),
-                        ("Ctrl+Q → C / Ctrl+K+Q", "現在のバッファを1枚閉じる (未保存時は確認)"),
-                        ("Ctrl+Q → Q", "アプリケーション終了 (未保存時は確認)"),
-                        ("Ctrl+Q → X", "アプリケーション完全終了 (未保存時は確認)"),
+                        ("Ctrl+K → D / F10", "上書き保存 / 保存ダイアログ"),
+                        ("Ctrl+Q → P", "印刷モード選択 (ソースコード印刷 / Markdown 整形印刷)"),
+                        ("Ctrl+Q → C / Ctrl+K → Q", "現在のバッファを1枚閉じる (未保存時は確認)"),
+                        ("Ctrl+Q → Q", "アプリ終了 (常駐モードON時はウィンドウ非表示で待機)"),
+                        ("Ctrl+Q → X", "アプリ完全終了 (常駐モード時も未保存確認のうえ終了)"),
                         ("ESC / F9", "2画面ファイラーへ切替 (検索バー表示中は閉じる)"),
+                        ("起動オプション: -z (--daemon) / --toggle", "非表示常駐起動 / 表示・非表示トグル切替"),
                     ],
                     AppMode::Filer => &[
                         ("Ctrl+E / X (↑ / ↓)", "ファイルカーソル移動"),
+                        ("PageUp (Ctrl+R) / PageDown / Home / End", "ページ移動・先頭 / 末尾移動"),
                         ("Tab / Ctrl+S / D (← / →)", "左右ペイン（アクティブ窓）切替"),
-                        ("Enter / ダブルクリック", "フォルダ移動・ファイルをバッファで開く"),
+                        ("Enter / Ctrl+M / ダブルクリック", "フォルダ移動・ファイルをバッファで開く"),
                         ("BackSpace / Ctrl+H", "親ディレクトリへ移動"),
                         ("Space", "ファイルマーク（複数選択・反転表示）"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
@@ -6377,28 +6550,35 @@ impl LzEditorApp {
                         ("F4 / F5 / F6", "反対側窓へコピー / 移動 / 削除"),
                         ("F8", "ソート順切替（名前/更新/サイズ/拡張子）"),
                         ("ESC / F9", "エディタ画面へ戻る"),
+                        ("Ctrl+Q → P", "印刷モード選択 (ソースコード / Markdown 整形印刷)"),
                         ("Ctrl+Q → C", "現在のバッファを1枚閉じる (未保存時は確認)"),
-                        ("Ctrl+Q → Q / X / F10", "アプリケーション終了 / 完全終了"),
+                        ("Ctrl+Q → Q", "アプリ終了 (常駐モードON時はウィンドウ非表示待機)"),
+                        ("Ctrl+Q → X / F10", "アプリケーション完全終了"),
                     ],
                 };
-                egui::Grid::new("vz_help_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 6.0])
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for &(k, desc) in rows {
-                            ui.label(
-                                egui::RichText::new(k)
-                                    .font(FontId::monospace(13.5))
-                                    .strong()
-                                    .color(TEXT_CYAN),
-                            );
-                            ui.label(
-                                egui::RichText::new(desc)
-                                    .font(FontId::monospace(13.5))
-                                    .color(TEXT_WHITE),
-                            );
-                            ui.end_row();
-                        }
+                        egui::Grid::new("vz_help_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 5.0])
+                            .show(ui, |ui| {
+                                for &(k, desc) in rows {
+                                    ui.label(
+                                        egui::RichText::new(k)
+                                            .font(FontId::monospace(12.5))
+                                            .strong()
+                                            .color(TEXT_CYAN),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(desc)
+                                            .font(FontId::monospace(12.5))
+                                            .color(TEXT_WHITE),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                     });
             });
         self.show_help = open;
@@ -6554,6 +6734,7 @@ impl LzEditorApp {
         let mut new_show_newline: Option<bool> = None;
         let mut new_show_whitespace: Option<bool> = None;
         let mut new_word_wrap: Option<bool> = None;
+        let mut new_resident_mode: Option<bool> = None;
         let mut commit_inputs = false;
         let mut apply_window_now = false;
         let mut reset_all_defaults = false;
@@ -6564,6 +6745,7 @@ impl LzEditorApp {
         let cur_show_newline = self.config.show_newline;
         let cur_show_whitespace = self.config.show_whitespace;
         let cur_word_wrap = self.config.word_wrap;
+        let cur_resident_mode = self.is_resident_mode();
         let preview_px = calc_window_inner_size_with_ctx(ctx, cur_base_font, cur_cols, cur_rows);
         let config_path_label = AppConfig::display_path(self.config_path.as_deref());
 
@@ -6992,6 +7174,27 @@ impl LzEditorApp {
                     new_word_wrap = Some(cb_word_wrap);
                 }
 
+                ui.add_space(6.0);
+                let mut cb_resident = cur_resident_mode;
+                if ui
+                    .checkbox(
+                        &mut cb_resident,
+                        egui::RichText::new("常駐モード（TSRモード）を有効にする")
+                            .font(FontId::monospace(12.5))
+                            .color(TEXT_AMBER),
+                    )
+                    .changed()
+                {
+                    new_resident_mode = Some(cb_resident);
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "   ON時: タイトルに [常駐] 表示。^Q Q / × で非表示待機、^Q X で完全終了",
+                    )
+                    .font(FontId::monospace(11.0))
+                    .color(TEXT_DIM_CYAN),
+                );
+
                 if !self.settings_feedback.is_empty() {
                     ui.add_space(6.0);
                     let fb_color = if self.settings_feedback.contains("失敗")
@@ -7066,6 +7269,7 @@ impl LzEditorApp {
             self.set_show_newline(defaults.show_newline);
             self.set_show_whitespace(defaults.show_whitespace);
             self.set_word_wrap(defaults.word_wrap);
+            self.set_resident_mode(defaults.resident_mode);
             self.settings_feedback =
                 "すべての設定を初期値 (16.0pt / 80×24 / 標準表示) に戻しました".to_string();
         } else {
@@ -7085,6 +7289,9 @@ impl LzEditorApp {
             }
             if let Some(enabled) = new_word_wrap {
                 self.set_word_wrap(enabled);
+            }
+            if let Some(enabled) = new_resident_mode {
+                self.set_resident_mode(enabled);
             }
         }
 
@@ -7769,6 +7976,197 @@ impl LzEditorApp {
                     self.status_message = "終了をキャンセルしました".to_string();
                 }
             }
+            FilerModal::PrintDialog {
+                ref mut mode_markdown,
+                ref mut show_line_numbers,
+            } => {
+                let mut do_print = false;
+                let mut do_cancel = false;
+                let (key_1, key_2, key_l, key_enter, key_esc) = ctx.input(|i| {
+                    (
+                        i.key_pressed(Key::Num1),
+                        i.key_pressed(Key::Num2),
+                        i.key_pressed(Key::L),
+                        i.key_pressed(Key::Enter),
+                        i.key_pressed(Key::Escape),
+                    )
+                });
+                if key_1 {
+                    *mode_markdown = false;
+                } else if key_2 {
+                    *mode_markdown = true;
+                }
+                if key_l && !*mode_markdown {
+                    *show_line_numbers = !*show_line_numbers;
+                }
+
+                let buf_name = self.cur_buf().display_name();
+
+                egui::Window::new("印刷モード選択 - LZ Editor (^Q P)")
+                    .collapsible(false)
+                    .resizable(false)
+                    .order(egui::Order::Foreground)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .frame(
+                        egui::Frame::window(&ctx.style())
+                            .fill(STATUS_BG)
+                            .stroke(Stroke::new(1.5_f32, TEXT_CYAN)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.label(
+                            egui::RichText::new(format!("対象バッファ: {buf_name}"))
+                                .font(FontId::monospace(13.0))
+                                .strong()
+                                .color(TEXT_WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "一時 HTML を生成してブラウザの標準印刷ダイアログを開きます。",
+                            )
+                            .font(FontId::monospace(11.5))
+                            .color(TEXT_DIM_CYAN),
+                        );
+                        ui.add_space(10.0);
+
+                        // Mode 1: Source Code
+                        let src_selected = !*mode_markdown;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{} [1] ソースコード印刷（白背景・等幅フォント）",
+                                        if src_selected { "●" } else { "○" }
+                                    ))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(if src_selected { TEXT_CYAN } else { TEXT_WHITE }),
+                                )
+                                .fill(if src_selected {
+                                    BG_TAB_ACTIVE
+                                } else {
+                                    BG_TAB_INACTIVE
+                                })
+                                .stroke(Stroke::new(
+                                    if src_selected { 1.5_f32 } else { 1.0_f32 },
+                                    if src_selected { TEXT_CYAN } else { BORDER_BLUE },
+                                ))
+                                .corner_radius(CornerRadius::same(2))
+                                .min_size(Vec2::new(400.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *mode_markdown = false;
+                        }
+
+                        if !*mode_markdown {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                ui.checkbox(
+                                    show_line_numbers,
+                                    egui::RichText::new("行番号を印刷する (L キーで切替)")
+                                        .font(FontId::monospace(12.5))
+                                        .color(TEXT_WHITE),
+                                );
+                            });
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Mode 2: Markdown
+                        let md_selected = *mode_markdown;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{} [2] Markdown 整形印刷（見出し・表・コード整形）",
+                                        if md_selected { "●" } else { "○" }
+                                    ))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(if md_selected { TEXT_CYAN } else { TEXT_WHITE }),
+                                )
+                                .fill(if md_selected {
+                                    BG_TAB_ACTIVE
+                                } else {
+                                    BG_TAB_INACTIVE
+                                })
+                                .stroke(Stroke::new(
+                                    if md_selected { 1.5_f32 } else { 1.0_f32 },
+                                    if md_selected { TEXT_CYAN } else { BORDER_BLUE },
+                                ))
+                                .corner_radius(CornerRadius::same(2))
+                                .min_size(Vec2::new(400.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *mode_markdown = true;
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            let print_btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("印刷を実行 (Enter)")
+                                        .font(FontId::monospace(13.0))
+                                        .strong()
+                                        .color(TEXT_CYAN),
+                                )
+                                .fill(BG_TAB_ACTIVE)
+                                .stroke(Stroke::new(1.5_f32, TEXT_CYAN))
+                                .corner_radius(CornerRadius::same(2)),
+                            );
+                            if print_btn.clicked() || key_enter {
+                                do_print = true;
+                            }
+
+                            ui.add_space(8.0);
+                            let cancel_btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("キャンセル (ESC)")
+                                        .font(FontId::monospace(12.5))
+                                        .color(TEXT_WHITE),
+                                )
+                                .fill(BG_TAB_INACTIVE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_BLUE))
+                                .corner_radius(CornerRadius::same(2)),
+                            );
+                            if cancel_btn.clicked() || key_esc {
+                                do_cancel = true;
+                            }
+                        });
+                    });
+
+                if do_print {
+                    keep_modal = false;
+                    let mode = if *mode_markdown {
+                        PrintMode::Markdown
+                    } else {
+                        PrintMode::SourceCode {
+                            show_line_numbers: *show_line_numbers,
+                        }
+                    };
+                    let title = self.cur_buf().display_name();
+                    let lines = self.cur_buf().lines.clone();
+                    match print_buffer(&title, &lines, mode) {
+                        Ok(path) => {
+                            self.status_message =
+                                format!("印刷プレビューを開きました: {}", path.display());
+                        }
+                        Err(e) => {
+                            self.status_message = format!("印刷エラー: {e}");
+                        }
+                    }
+                } else if do_cancel {
+                    keep_modal = false;
+                    self.status_message = "印刷をキャンセルしました".to_string();
+                }
+            }
         }
 
         if keep_modal {
@@ -8011,6 +8409,7 @@ fn detect_system_window_theme() -> egui::SystemTheme {
 impl LzEditorApp {
     /// One full UI frame (shared by `eframe::App::update` and headless input-simulation tests).
     fn run_frame(&mut self, ctx: &egui::Context) {
+        self.poll_ipc(ctx);
         self.poll_dialog(ctx);
         self.handle_viewport_close_request(ctx);
         // Pin keyboard focus to the editor before processing keys so egui's Tab / Arrow focus
@@ -8051,6 +8450,8 @@ impl LzEditorApp {
 
         if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if !self.window_visible && self.ipc_handle.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 }
@@ -8107,6 +8508,9 @@ mod tests {
             filer_modal: None,
             search: SearchState::new(),
             mouse_selecting: false,
+            ipc_handle: None,
+            session_resident: false,
+            window_visible: true,
         }
     }
 
@@ -10343,7 +10747,165 @@ mod tests {
         assert_eq!(app.prefix, PrefixKey::None);
         assert_eq!((app.cur_buf().cursor_line, app.cur_buf().cursor_col), (1, 6));
     }
+
+    #[test]
+    fn test_tsr_resident_mode_title_hide_show_and_force_quit() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let send = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                app.handle_viewport_close_request(ctx);
+                app.handle_events(ctx);
+            })
+        };
+
+        let mut app = make_test_app();
+        app.set_resident_mode(true);
+        assert!(app.is_resident_mode());
+        assert!(app.compute_window_title().contains("[常駐]"));
+
+        // 1. In resident mode, ^Q -> Q hides window instead of exiting (even with dirty buffer)
+        assert!(app.cur_buf().dirty);
+        let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        let out = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::NONE)]);
+        assert!(!app.allow_close);
+        assert!(!app.window_visible);
+        assert!(app.filer_modal.is_none());
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Close));
+
+        // 2. IPC Toggle restores window visibility with Focus
+        let out_show = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_ipc_command(ctx, IpcCommand::Toggle);
+        });
+        assert!(app.window_visible);
+        let show_cmds = &out_show.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(show_cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(show_cmds.contains(&egui::ViewportCommand::Focus));
+
+        // 3. OS close button (X) cancels close and hides window in resident mode
+        let mut close_raw = egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        };
+        close_raw
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out_x = ctx.run(close_raw, |ctx| {
+            app.handle_viewport_close_request(ctx);
+        });
+        assert!(!app.allow_close);
+        assert!(!app.window_visible);
+        let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(x_cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(x_cmds.contains(&egui::ViewportCommand::Visible(false)));
+
+        // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close when clean)
+        app.window_visible = true;
+        let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        let _ = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::NONE)]);
+        assert!(!app.allow_close);
+        assert!(matches!(app.filer_modal, Some(FilerModal::ConfirmQuit)));
+
+        app.filer_modal = None;
+        app.cur_buf_mut().dirty = false;
+        let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        let out_force = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::SHIFT)]);
+        assert!(app.allow_close);
+        let force_cmds = &out_force.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(force_cmds.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn test_ctrl_q_p_opens_print_dialog_and_mode_toggles() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let run = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.handle_events(ctx);
+                app.render_filer_modal(ctx);
+            });
+        };
+
+        // Markdown file defaults to Markdown print mode
+        let mut app = make_test_app();
+        assert!(app.cur_buf().is_markdown());
+        run(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        run(
+            &mut app,
+            vec![
+                key_ev(Key::P, egui::Modifiers::NONE),
+                Event::Text("p".to_string()),
+            ],
+        );
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::PrintDialog {
+                mode_markdown: true,
+                show_line_numbers: true
+            })
+        ));
+
+        // Pressing '1' switches to Source Code mode; pressing 'L' toggles line numbers off
+        run(&mut app, vec![key_ev(Key::Num1, egui::Modifiers::NONE)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::PrintDialog {
+                mode_markdown: false,
+                show_line_numbers: true
+            })
+        ));
+        run(&mut app, vec![key_ev(Key::L, egui::Modifiers::NONE)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::PrintDialog {
+                mode_markdown: false,
+                show_line_numbers: false
+            })
+        ));
+
+        // Pressing '2' switches back to Markdown mode; ESC cancels modal
+        run(&mut app, vec![key_ev(Key::Num2, egui::Modifiers::NONE)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::PrintDialog {
+                mode_markdown: true,
+                ..
+            })
+        ));
+        run(&mut app, vec![key_ev(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.filer_modal.is_none());
+    }
 }
+
 
 
 

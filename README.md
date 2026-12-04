@@ -72,50 +72,58 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 - **I-Beam Cursor, Mouse Drag Selection & Rectangular (Box) Selection / Iビームカーソル・マウスドラッグ選択・矩形選択 (v0.4.1)**  
   Hovering or dragging in the editor text area (excluding the line-number gutter, suppressed while modals are open) switches to an I-beam (`Text`) cursor. Left-drag or `Shift+Click` selects normal text ranges, while `Alt+Drag` (`Ctrl+Alt+Drag` on Linux WMs) or `Alt+Shift+Arrow` enters display-column-based rectangular (box) selection (full-width = 2 cols, half-width = 1 col) with yellow highlight and single-Undo `Ctrl+C` / `Ctrl+X` / `Delete` / `BackSpace` bulk editing.
 - **Two-Stroke `^Q` Quit & Buffer-Close Commands / `^Q` プレフィックス2ストローク終了・バッファ閉じコマンド (v0.4.2)**  
-  Pressing `Ctrl+Q` enters the `^Q-` prefix waiting state (displayed in the status bar; cancel with `ESC` or any unassigned key): `^Q` → `Q` quits the app (with unsaved confirmation modal; isolated for future resident/hide mode), `^Q` → `X` performs a full quit, and `^Q` → `C` closes the active buffer tab (prompting on unsaved changes and resetting to a fresh empty `[無題]` buffer when closing the last tab).
+  Pressing `Ctrl+Q` enters the `^Q-` prefix waiting state (displayed in the status bar; cancel with `ESC` or any unassigned key): `^Q` → `Q` quits the app (or hides the window in TSR resident mode), `^Q` → `X` performs a full quit (with unsaved confirmation modal), and `^Q` → `C` closes the active buffer tab (prompting on unsaved changes and resetting to a fresh empty `[無題]` buffer when closing the last tab).
+- **Lightweight HTML Print (`^Q` → `P`) / 軽量 HTML 印刷機能 (v0.5.0)**  
+  Press `Ctrl+Q` → `P` (or `ファイル` → `印刷...`) to choose between **Source Code Print** (clean white-background monospace `<pre>` with toggleable line numbers) and **Markdown Formatted Print** (headings, lists, tasks, tables, quotes, and code blocks with `@media print` CSS). Generates `/tmp/lz-print-<timestamp>.html` and opens it via `xdg-open`, automatically invoking the OS print dialog via `window.print()` with zero binary bloat.
+- **Single-Instance Unix Socket IPC & TSR Resident Mode (`-z` / `--toggle`) / 2重起動防止＆TSR常駐モード (v0.5.0)**  
+  Uses a per-user Unix domain socket (`$XDG_RUNTIME_DIR/lz-editor.sock` or `/tmp/lz-editor-$USER.sock`) to prevent duplicate instances—subsequent launches forward `OPEN <path>`, `SHOW`, or `TOGGLE` to the running process and exit immediately. Launch hidden in the background with `lz -z` (`--daemon`), toggle visibility anytime with `lz --toggle`, or enable **常駐モード（TSRモード）** in Settings (`config.toml`). When resident mode is ON, the window title displays `[常駐]`, `^Q` → `Q` and the window `×` button hide the window while keeping buffers in memory, and only `^Q` → `X` fully exits (with unsaved confirmation).
 
 ---
 
-## Keybindings / キーバインド
+## Keybindings & Mouse Operations / キーバインド・マウス操作
 
 ### Editor Mode / エディタ画面
 
-| Key / キー | Action (EN) | 機能 (JA) |
+| Key / Mouse / キー・マウス | Action (EN) | 機能 (JA) |
 | :--- | :--- | :--- |
 | `Ctrl+E` / `S` / `D` / `X` | Diamond cursor Up / Left / Right / Down (`Ctrl+X` cuts when selected) | ダイヤモンドカーソル移動（ビュー時は上下スクロール、選択中は `Ctrl+X` で切取） |
-| `Shift` + `←`/`→`/`↑`/`↓` / `Home` / `End` / `PgUp` / `PgDn` | Extend/shrink range selection (yellow highlight) | 範囲選択の拡張・縮小（黄色ハイライト表示） |
+| `Shift` + `↑`/`↓`/`←`/`→` / `Home` / `End` / `PgUp` / `PgDn` | Extend/shrink range selection (yellow highlight) | 通常範囲選択の拡張・縮小（黄色ハイライト表示） |
 | Left-drag / `Shift` + Click | Mouse drag range selection / extend selection | マウスドラッグ通常範囲選択 / 範囲拡張 |
 | `Alt` + Left-drag (`Ctrl+Alt` + Left-drag) / `Alt+Shift` + `↑`/`↓`/`←`/`→` | Rectangular (box) selection by display column | 表示カラム基準の矩形選択（ボックス選択） |
 | `Ctrl+Shift+←` / `→` | Extend range selection by word | 単語単位の範囲選択 |
-| `Ctrl+C` / `Ctrl+X` | Copy / Cut active selection (normal or rectangular) | 選択範囲のコピー / 切り取り（通常・矩形対応） |
-| `Ctrl+A` / `F7` / `F8` | Move word Left / Right (JP & ASCII aware) | 単語単位の左・右移動（日本語・英数対応） |
-| `Ctrl+Q+S` / `Ctrl+Q+D` | Line start / Line end (`Home` / `End`) | 行頭・行末移動（`Home` / `End` も可） |
-| `Ctrl+Q+R` / `Ctrl+Q+Ctrl+C` | Document top / bottom | ファイル先頭・末尾移動 |
-| `Ctrl+Q+F` / `Ctrl+F` | Open bottom search bar (`Enter`: next, `Shift+Enter`: prev) | 画面下部に検索バー表示（`Enter` で次を検索） |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (supports normal & rectangular selection) | 選択範囲のコピー / 切り取り / 貼り付け（通常・矩形選択対応） |
+| `Ctrl+A` / `Ctrl+←` / `Ctrl+→` / `F7` / `F8` | Move word Left / Right (JP & ASCII aware) | 単語単位の左・右移動（日本語・英数対応） |
+| `Ctrl+Q` → `S` / `D` (`F4` / `F5` / `Home` / `End`) | Line start / Line end | 行頭・行末移動 |
+| `Ctrl+Q` → `R` / `Ctrl+Home` | Jump to document top | ファイル先頭移動 |
+| `Ctrl+Q` → `Ctrl+C` / `Ctrl+End` | Jump to document bottom | ファイル末尾移動 |
+| `Ctrl+R` / `PageUp` / `PageDown` | Scroll page Up / Down | ページ上下移動・スクロール |
+| `Ctrl+Q` → `F` / `Ctrl+F` | Open bottom search bar (`Enter`: next, `Shift+Enter`: prev) | 画面下部に検索バー表示（`Enter`: 次 / `Shift+Enter`: 前） |
 | `Ctrl+L` (`Ctrl+Shift+L`) | Repeat search next (previous) | 連続検索（次を検索 / 前を検索） |
-| `Ctrl+Q+A` / `Ctrl+H` | Open search & replace bar (1-by-1 / Replace All) | 検索・置換バー表示（1件置換・全置換） |
-| `Ctrl+Y` | Delete current line | 現在行の削除 |
-| `Ctrl+G` / `Delete` | Delete character at cursor (or active selection) | カーソル位置の1文字削除（選択中は範囲削除） |
-| `BackSpace` | Delete previous character (or active selection) | 前1文字削除（選択中は範囲削除） |
+| `Ctrl+Q` → `A` / `Ctrl+H` | Open search & replace bar (`Enter`: 1-by-1, `Ctrl+Enter`: Replace All) | 検索・置換バー表示（`Enter`: 1件置換 / `Ctrl+Enter`: 全置換） |
+| `Ctrl+Y` / `F6` | Delete current line | 現在行の削除 |
+| `Ctrl+G` / `Delete` | Delete character at cursor (or bulk-delete active/box selection) | カーソル位置の1文字削除（選択中は通常/矩形一括削除） |
+| `BackSpace` | Delete previous character (or bulk-delete active/box selection) | 前1文字削除（選択中は通常/矩形一括削除） |
 | `Ctrl+W` (`Ctrl+Shift+W`) | Switch next (previous) buffer | 複数バッファ（裏画面）切替 |
-| `Ctrl+P` / `Ctrl+K+V` / `Alt+P` | Toggle Markdown Edit / View mode | Markdown 編集 / ビュー（プレビュー）切替 |
+| `Ctrl+P` / `Ctrl+K` → `V` / `Alt+P` | Toggle Markdown Edit / View mode | Markdown 編集 / ビュー（プレビュー）切替 |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset | フォントサイズ拡大・縮小・リセット |
-| `Ctrl+K+D` / `F10` | Save / Save As dialog | 上書き保存 / 名前を付けて保存 |
-| `Ctrl+Q` → `C` / `Ctrl+K+Q` | Close current buffer tab (unsaved confirmation; last tab resets to empty) | 現在のバッファ（タブ）を1枚閉じる（未保存時は確認、最後の1枚は空の新規バッファ） |
-| `Ctrl+Q` → `Q` | Quit application (with unsaved confirmation) | アプリケーション終了（未保存時は確認） |
-| `Ctrl+Q` → `X` | Full quit application (with unsaved confirmation) | アプリケーション完全終了（未保存時は確認） |
-| `ESC` / `F9` | Switch to 2-Pane Filer (closes search bar first) | 2画面ファイラーへ切替（検索バー表示中は閉じる） |
+| `Ctrl+K` → `D` / `F10` | Save / Save As dialog | 上書き保存 / 名前を付けて保存 |
+| `Ctrl+Q` → `P` | Open Print dialog (Source Code / Markdown formatted print) | 印刷モード選択（ソースコード印刷 / Markdown 整形印刷） |
+| `Ctrl+Q` → `C` / `Ctrl+K` → `Q` | Close current buffer tab (unsaved confirmation; last tab resets to empty) | 現在のバッファ（タブ）を1枚閉じる（未保存時は確認、最後の1枚は空の新規バッファ） |
+| `Ctrl+Q` → `Q` | Quit application (or hide window in TSR resident mode) | アプリケーション終了（常駐モード ON 時はウィンドウ非表示待機） |
+| `Ctrl+Q` → `X` | Full quit application (with unsaved confirmation even in TSR mode) | アプリケーション完全終了（常駐モード時も未保存確認のうえ終了） |
+| `ESC` / `F9` | Switch to 2-Pane Filer (closes search bar / cancels `^Q-` first) | 2画面ファイラーへ切替（検索バー表示中・`^Q-` 待機中はキャンセル優先） |
 | `F1` | Toggle keybinding help | キーバインドヘルプ表示 |
 | `F2` / `F3` | New buffer / Open file dialog | 新規バッファ / ファイルを開く |
 
 ### 2-Pane Filer Mode / 2画面ファイラー画面
 
-| Key / キー | Action (EN) | 機能 (JA) |
+| Key / Mouse / キー・マウス | Action (EN) | 機能 (JA) |
 | :--- | :--- | :--- |
 | `Ctrl+E` / `Ctrl+X` (`↑` / `↓`) | Move file cursor Up / Down | ファイルカーソル移動 |
+| `PageUp` (`Ctrl+R`) / `PageDown` / `Home` / `End` | Page Up / Page Down / Top / Bottom | ページ上下・先頭・末尾移動 |
 | `Tab` | Toggle Left / Right active pane | 左右ペイン（アクティブ窓）トグル切替 |
 | `Ctrl+S` / `Ctrl+D` (`←` / `→`) | Focus Left / Right pane | 左窓 / 右窓へアクティブ切替 |
-| `Enter` / Double-click | Enter directory or open file in buffer | フォルダ移動 / ファイルを新規バッファで開く |
+| `Enter` / `Ctrl+M` / Double-click | Enter directory or open file in buffer | フォルダ移動 / ファイルを新規バッファで開く |
 | `BackSpace` / `Ctrl+H` | Go to parent directory (`..`) | 親ディレクトリへ移動 |
 | `Space` | Toggle file mark & move down | ファイルマーク（複数選択・反転表示） |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset | フォントサイズ拡大・縮小・リセット |
@@ -123,7 +131,20 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `F4` / `F5` / `F6` | Copy / Move (to opposite pane) / Delete | 反対側窓へコピー / 移動 / 削除 |
 | `F8` | Cycle sort order (Name / Date / Size / Ext) | ソート順切替（名前・更新・サイズ・拡張子） |
 | `ESC` / `F9` | Return to Editor | エディタ画面へ戻る |
-| `F10` | Quit LZ Editor | アプリ終了（未保存時は確認） |
+| `Ctrl+Q` → `P` | Open Print dialog | 印刷モード選択ダイアログを開く |
+| `Ctrl+Q` → `C` | Close current buffer tab | 現在のバッファを1枚閉じる |
+| `Ctrl+Q` → `Q` | Quit application (or hide window in TSR resident mode) | アプリケーション終了（常駐モード ON 時はウィンドウ非表示待機） |
+| `Ctrl+Q` → `X` / `F10` | Full quit LZ Editor (with unsaved confirmation) | アプリ完全終了（未保存時は確認） |
+
+### CLI Options / コマンドラインオプション
+
+| Option / オプション | Action (EN) | 機能 (JA) |
+| :--- | :--- | :--- |
+| `lz [FILE...]` | Launch and open file(s); forwards `OPEN` + `SHOW` to existing instance if already running | ファイルを指定して起動（すでに起動中なら既存プロセスへ渡して表示） |
+| `lz -z` / `lz --daemon` | Start hidden in background TSR resident mode (classic VZ `-z` switch) | ウィンドウ非表示のままバックグラウンド常駐（TSR）待機で起動 |
+| `lz --toggle` | Toggle window visibility if running, or launch visibly if not running | 起動中ならウィンドウの表示／非表示を切替、未起動なら通常表示で起動 |
+| `lz -h` / `lz --help` | Print CLI usage and exit | コマンドラインオプションのヘルプを表示 |
+| `lz -V` / `lz --version` | Print version information and exit | バージョン情報を表示 |
 
 ---
 
@@ -196,7 +217,7 @@ cp target/release/lz ./lz
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.4.2）
+### Completed / 実装済み（〜 v0.5.0）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -205,6 +226,7 @@ cp target/release/lz ./lz
 - [x] **v0.4.0**: PC-98 Settings dialog & `~/.config/lz-editor/config.toml` persistence, `80×24` text-grid window auto-sizing, newline (`↵`) / full-width space (`□`) / tab (`›`) markers & right-edge word wrap, `Shift + Cursor` range selection with PC-98 bright yellow highlight, unsaved-changes quit/close confirmation modal, and forced Wayland dark window-frame theme sync
 - [x] **v0.4.1**: I-beam text cursor in editor body (with modal suppression), mouse drag & `Shift+Click` range selection, and display-column rectangular (box) selection (`Alt+Drag` / `Ctrl+Alt+Drag` / `Alt+Shift+Arrow`) with single-Undo bulk copy (`Ctrl+C`), cut (`Ctrl+X`), and delete (`Delete`/`BackSpace`)
 - [x] **v0.4.2**: Two-stroke `^Q` prefix commands (`^Q-` status bar indicator, `^Q Q` quit, `^Q X` full quit, `^Q C` close current buffer tab with unsaved confirmation and empty-buffer reset)
+- [x] **v0.5.0**: Lightweight HTML print (`^Q P` with Source Code & Markdown formatted modes via `xdg-open` + `window.print()`), Unix domain socket single-instance IPC, TSR resident mode (`config.toml` & Settings checkbox, `[常駐]` title, `^Q Q` / `×` hide-to-background, `^Q X` full quit), and CLI switches (`-z`/`--daemon`, `--toggle`)
 
 ### Planned / 今後の予定
 
