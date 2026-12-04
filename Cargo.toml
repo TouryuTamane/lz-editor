@@ -22,6 +22,7 @@ unicode-width = "0.2"
 # such as GNOME/Mutter that do not provide server-side decorations; without this, winit
 # falls back to a blank titlebar with no title text.
 [target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
 
 [profile.release]

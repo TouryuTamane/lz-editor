@@ -9,6 +9,7 @@ mod ipc;
 mod markdown;
 mod print;
 mod search;
+mod tray;
 
 use app::LzEditorApp;
 use config::AppConfig;

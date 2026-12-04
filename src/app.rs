@@ -18,6 +18,7 @@ use crate::ipc::{BoundIpcListener, IpcCommand, IpcHandle};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
+use crate::tray::{TrayCommand, TrayHandle};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -426,6 +427,9 @@ pub struct LzEditorApp {
     window_visible: bool,
     force_quit: bool,
     initial_hide_pending: bool,
+    tray_handle: Option<TrayHandle>,
+    tray_enabled: bool,
+    tray_spawn_failed: bool,
 }
 
 impl LzEditorApp {
@@ -496,7 +500,7 @@ impl LzEditorApp {
         let initial_cols = config.window_cols as usize;
         let window_theme = detect_system_window_theme();
 
-        Self {
+        let mut app = Self {
             mode: AppMode::Editor,
             buffers,
             active_buf: 0,
@@ -538,7 +542,12 @@ impl LzEditorApp {
             window_visible: !start_hidden,
             force_quit: false,
             initial_hide_pending: start_hidden,
-        }
+            tray_handle: None,
+            tray_enabled: true,
+            tray_spawn_failed: false,
+        };
+        app.sync_tray_icon(&cc.egui_ctx);
+        app
     }
 
     fn configure_visuals(ctx: &egui::Context) {
@@ -1277,6 +1286,61 @@ impl LzEditorApp {
         }
         for cmd in pending {
             self.handle_ipc_command(ctx, cmd);
+        }
+    }
+
+    fn sync_tray_icon(&mut self, ctx: &egui::Context) {
+        if !self.tray_enabled {
+            return;
+        }
+        if self.is_resident_mode() {
+            if self.tray_handle.is_none() && !self.tray_spawn_failed {
+                let tray_ctx = ctx.clone();
+                match TrayHandle::spawn(move || {
+                    tray_ctx.request_repaint();
+                }) {
+                    Ok(handle) => {
+                        self.tray_handle = Some(handle);
+                    }
+                    Err(_) => {
+                        self.tray_spawn_failed = true;
+                    }
+                }
+            }
+        } else if self.tray_handle.is_some() {
+            self.tray_handle = None;
+            self.tray_spawn_failed = false;
+        }
+    }
+
+    fn handle_tray_command(&mut self, ctx: &egui::Context, cmd: TrayCommand) {
+        match cmd {
+            TrayCommand::Toggle => {
+                self.handle_ipc_command(ctx, IpcCommand::Toggle);
+            }
+            TrayCommand::NewBuffer => {
+                self.new_empty_buffer();
+                self.mode = AppMode::Editor;
+                self.show_window(ctx);
+            }
+            TrayCommand::ForceQuit => {
+                if !self.window_visible && self.has_any_dirty_buffer() {
+                    self.show_window(ctx);
+                }
+                self.request_force_quit(ctx);
+            }
+        }
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let mut pending = Vec::new();
+        if let Some(handle) = &self.tray_handle {
+            while let Some(cmd) = handle.try_recv() {
+                pending.push(cmd);
+            }
+        }
+        for cmd in pending {
+            self.handle_tray_command(ctx, cmd);
         }
     }
 
@@ -8423,7 +8487,9 @@ impl LzEditorApp {
             self.initial_hide_pending = false;
             self.hide_window(ctx);
         }
+        self.sync_tray_icon(ctx);
         self.poll_ipc(ctx);
+        self.poll_tray(ctx);
         self.poll_dialog(ctx);
         self.handle_viewport_close_request(ctx);
         // Pin keyboard focus to the editor before processing keys so egui's Tab / Arrow focus
@@ -8464,7 +8530,8 @@ impl LzEditorApp {
 
         if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else if !self.window_visible && self.ipc_handle.is_some() {
+        } else if !self.window_visible && (self.ipc_handle.is_some() || self.tray_handle.is_some())
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -8527,6 +8594,9 @@ mod tests {
             window_visible: true,
             force_quit: false,
             initial_hide_pending: false,
+            tray_handle: None,
+            tray_enabled: false,
+            tray_spawn_failed: false,
         }
     }
 
@@ -10944,6 +11014,63 @@ mod tests {
         ));
         run(&mut app, vec![key_ev(Key::Escape, egui::Modifiers::NONE)]);
         assert!(app.filer_modal.is_none());
+    }
+
+    #[test]
+    fn test_tray_commands_toggle_new_buffer_and_force_quit() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        app.set_resident_mode(true);
+        app.window_visible = true;
+        assert_eq!(app.buffers.len(), 1);
+
+        // 1. Tray Toggle hides visible window
+        let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_tray_command(ctx, TrayCommand::Toggle);
+        });
+        assert!(!app.window_visible);
+        let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+
+        // 2. Tray NewBuffer opens a fresh buffer and brings window back to front
+        let out_new = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_tray_command(ctx, TrayCommand::NewBuffer);
+        });
+        assert!(app.window_visible);
+        assert_eq!(app.mode, AppMode::Editor);
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.cur_buf().display_name(), "[無題]");
+        let new_cmds = &out_new.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(new_cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(new_cmds.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(new_cmds.contains(&egui::ViewportCommand::Focus));
+
+        // 3. Tray ForceQuit while hidden with dirty buffer shows window and opens ConfirmQuit
+        app.window_visible = false;
+        assert!(app.has_any_dirty_buffer());
+        let out_dirty = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_tray_command(ctx, TrayCommand::ForceQuit);
+        });
+        assert!(app.window_visible);
+        assert!(!app.force_quit);
+        assert!(matches!(app.filer_modal, Some(FilerModal::ConfirmQuit)));
+        let dirty_cmds = &out_dirty.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(dirty_cmds.contains(&egui::ViewportCommand::Visible(true)));
+
+        // 4. Tray ForceQuit when all buffers are clean performs full quit
+        app.filer_modal = None;
+        for slot in &mut app.buffers {
+            slot.buffer.dirty = false;
+        }
+        let out_quit = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_tray_command(ctx, TrayCommand::ForceQuit);
+        });
+        assert!(app.force_quit);
+        assert!(app.allow_close);
+        let quit_cmds = &out_quit.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(quit_cmds.contains(&egui::ViewportCommand::Close));
     }
 }
 
