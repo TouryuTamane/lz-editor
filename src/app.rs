@@ -1383,6 +1383,18 @@ impl LzEditorApp {
         }
     }
 
+    /// `^Q Q`（通常終了）のエントリポイント。
+    /// 将来の常駐モード実装時は、この関数をウィンドウ隠蔽（hide）動作へ差し替える。
+    fn request_soft_quit(&mut self, ctx: &egui::Context) {
+        self.request_quit(ctx);
+    }
+
+    /// `^Q X`（完全終了）のエントリポイント。
+    /// 常駐モード実装後も、未保存確認モーダル経由でアプリケーションを完全終了する。
+    fn request_force_quit(&mut self, ctx: &egui::Context) {
+        self.request_quit(ctx);
+    }
+
     // --- Clipboard & Edit Menu Helpers ---
 
     fn menu_undo(&mut self) {
@@ -1880,7 +1892,7 @@ impl LzEditorApp {
                 },
                 MenuEntry::Item {
                     label: Cow::Borrowed("現在のバッファを閉じる"),
-                    shortcut: "^K^Q",
+                    shortcut: "^Q C / ^K^Q",
                     action: MenuAction::CloseBuffer,
                     enabled: true,
                 },
@@ -1898,7 +1910,7 @@ impl LzEditorApp {
                 MenuEntry::Separator,
                 MenuEntry::Item {
                     label: Cow::Borrowed("終了"),
-                    shortcut: "",
+                    shortcut: "^Q Q / ^Q X",
                     action: MenuAction::Quit,
                     enabled: true,
                 },
@@ -2453,27 +2465,49 @@ impl LzEditorApp {
             return;
         }
 
-        // Handle two-stroke ^Q+F / ^Q+A even while the search bar is focused
+        // Handle two-stroke ^Q commands even while the search bar is focused
         if self.prefix == PrefixKey::CtrlQ {
+            let cut_pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut)));
+            if cut_pressed {
+                self.prefix = PrefixKey::None;
+                ctx.input_mut(|i| {
+                    i.events
+                        .retain(|e| !matches!(e, Event::Cut | Event::Key { pressed: true, .. } | Event::Text(_)));
+                });
+                self.request_force_quit(ctx);
+                return;
+            }
             let pressed_key = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     Event::Key {
-                        key, pressed: true, ..
-                    } => Some(*key),
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
                     _ => None,
                 })
             });
-            if let Some(key) = pressed_key {
+            if let Some((key, modifiers)) = pressed_key {
                 self.prefix = PrefixKey::None;
-                // Consume both key and any accompanying Text event so 'f'/'a' is not typed into input
+                // Consume both key and any accompanying Text event so the second stroke is not typed into input
                 ctx.input_mut(|i| {
                     i.events
                         .retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
                 });
+                let ctrl = modifiers.ctrl || modifiers.command;
                 match key {
+                    Key::Q => self.request_soft_quit(ctx),
+                    Key::X => self.request_force_quit(ctx),
+                    Key::C if !ctrl => self.close_current_buffer(),
                     Key::F => self.open_search_bar(false),
                     Key::A => self.open_search_bar(true),
-                    _ => {}
+                    Key::Escape => {
+                        self.status_message = "コマンドをキャンセルしました".to_string();
+                    }
+                    _ => {
+                        self.status_message = format!("未定義の ^Q コマンド: {key:?}");
+                    }
                 }
                 return;
             }
@@ -2482,7 +2516,8 @@ impl LzEditorApp {
         // Ctrl+Q prefix while in search bar
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Q)) {
             self.prefix = PrefixKey::CtrlQ;
-            self.status_message = "^Q  [F:検索  A:置換  ESC:取消]".to_string();
+            self.status_message =
+                "^Q-  [Q:終了  X:完全終了  C:閉じる  F:検索  A:置換  ESC:取消]".to_string();
             return;
         }
 
@@ -2600,7 +2635,11 @@ impl LzEditorApp {
                     }
                     suppress_text_this_frame = true;
                     handled_cut_this_frame = true;
-                    if self.prefix == PrefixKey::None {
+                    if self.prefix == PrefixKey::CtrlQ {
+                        self.prefix = PrefixKey::None;
+                        self.request_force_quit(ctx);
+                        return;
+                    } else if self.prefix == PrefixKey::None {
                         if in_md_view {
                             self.scroll_markdown_by(self.line_height * 2.5);
                         } else if self.cur_buf().has_selection() {
@@ -2668,6 +2707,31 @@ impl LzEditorApp {
                             suppress_text_this_frame = true;
                             self.prefix = PrefixKey::None;
                             match key {
+                                Key::Q => {
+                                    self.request_soft_quit(ctx);
+                                    return;
+                                }
+                                Key::X => {
+                                    if !handled_cut_this_frame {
+                                        self.request_force_quit(ctx);
+                                    }
+                                    return;
+                                }
+                                Key::C if !ctrl => {
+                                    self.close_current_buffer();
+                                    return;
+                                }
+                                Key::C => {
+                                    if !handled_copy_this_frame {
+                                        handled_copy_this_frame = true;
+                                        if in_md_view {
+                                            self.scroll_markdown_to_bottom();
+                                        } else {
+                                            self.move_cursor_doc_end_ex(false);
+                                        }
+                                        self.status_message = "ファイル末尾へ移動 (^Q^C)".to_string();
+                                    }
+                                }
                                 Key::F => {
                                     self.open_search_bar(false);
                                     return;
@@ -2695,14 +2759,6 @@ impl LzEditorApp {
                                         self.move_cursor_doc_start_ex(false);
                                     }
                                     self.status_message = "ファイル先頭へ移動 (^Q^R)".to_string();
-                                }
-                                Key::C => {
-                                    if in_md_view {
-                                        self.scroll_markdown_to_bottom();
-                                    } else {
-                                        self.move_cursor_doc_end_ex(false);
-                                    }
-                                    self.status_message = "ファイル末尾へ移動 (^Q^C)".to_string();
                                 }
                                 Key::Escape => {
                                     self.status_message = "コマンドをキャンセルしました".to_string();
@@ -2965,14 +3021,14 @@ impl LzEditorApp {
                             Key::Q => {
                                 self.prefix = PrefixKey::CtrlQ;
                                 self.status_message =
-                                    "^Q  [F:検索  A:置換  S:行頭  D:行末  R:先頭  C:末尾  ESC:取消]"
+                                    "^Q-  [Q:終了  X:完全終了  C:閉じる  F:検索  A:置換  S:行頭  D:行末  R:先頭  ^C:末尾  ESC:取消]"
                                         .to_string();
                                 true
                             }
                             Key::K => {
                                 self.prefix = PrefixKey::CtrlK;
                                 self.status_message =
-                                    "^K  [D:保存  V:MDビュー切替  Q:閉じる  ESC:取消]"
+                                    "^K-  [D:保存  V:MDビュー切替  Q:閉じる  ESC:取消]"
                                         .to_string();
                                 true
                             }
@@ -3100,8 +3156,14 @@ impl LzEditorApp {
 
         for event in events {
             match event {
-                // Ctrl+X is converted to Event::Cut by egui_winit -> Filer cursor DOWN!
+                // Ctrl+X is converted to Event::Cut by egui_winit -> ^Q^X force quit or Filer cursor DOWN!
                 Event::Cut => {
+                    if self.prefix == PrefixKey::CtrlQ {
+                        self.prefix = PrefixKey::None;
+                        self.request_force_quit(ctx);
+                        return;
+                    }
+                    self.prefix = PrefixKey::None;
                     self.filer.active_pane_mut().move_down();
                 }
 
@@ -3112,6 +3174,32 @@ impl LzEditorApp {
                     ..
                 } => {
                     let ctrl = modifiers.ctrl || modifiers.command;
+
+                    // Two-stroke ^Q prefix commands in Filer mode
+                    if self.prefix == PrefixKey::CtrlQ {
+                        self.prefix = PrefixKey::None;
+                        match key {
+                            Key::Q => {
+                                self.request_soft_quit(ctx);
+                                return;
+                            }
+                            Key::X => {
+                                self.request_force_quit(ctx);
+                                return;
+                            }
+                            Key::C if !ctrl => {
+                                self.close_current_buffer();
+                                return;
+                            }
+                            Key::Escape => {
+                                self.status_message = "コマンドをキャンセルしました".to_string();
+                            }
+                            _ => {
+                                self.status_message = format!("未定義の ^Q コマンド: {key:?}");
+                            }
+                        }
+                        continue;
+                    }
 
                     // Function keys F1..F10
                     let fkey_action = match key {
@@ -3153,6 +3241,12 @@ impl LzEditorApp {
 
                     if ctrl && !modifiers.alt {
                         match key {
+                            Key::Q => {
+                                self.prefix = PrefixKey::CtrlQ;
+                                self.status_message =
+                                    "^Q-  [Q:終了  X:完全終了  C:バッファ閉じる  ESC:取消]"
+                                        .to_string();
+                            }
                             Key::E => self.filer.active_pane_mut().move_up(),
                             Key::X => self.filer.active_pane_mut().move_down(),
                             Key::S => {
@@ -3655,12 +3749,12 @@ impl LzEditorApp {
                             }
                         }
 
-                        // Prefix key badge (^Q / ^K)
+                        // Prefix key badge (^Q- / ^K-)
                         if self.prefix != PrefixKey::None {
                             ui.add_space(8.0);
                             let ptext = match self.prefix {
-                                PrefixKey::CtrlQ => "^Q",
-                                PrefixKey::CtrlK => "^K",
+                                PrefixKey::CtrlQ => "^Q-",
+                                PrefixKey::CtrlK => "^K-",
                                 PrefixKey::None => "",
                             };
                             egui::Frame::NONE
@@ -3813,6 +3907,28 @@ impl LzEditorApp {
                                             .font(FontId::monospace(12.5))
                                             .strong()
                                             .color(TEXT_AMBER),
+                                    );
+                                });
+                        }
+
+                        // Prefix key badge (^Q- / ^K-)
+                        if self.prefix != PrefixKey::None {
+                            ui.add_space(8.0);
+                            let ptext = match self.prefix {
+                                PrefixKey::CtrlQ => "^Q-",
+                                PrefixKey::CtrlK => "^K-",
+                                PrefixKey::None => "",
+                            };
+                            egui::Frame::NONE
+                                .fill(TEXT_AMBER)
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(ptext)
+                                            .font(FontId::monospace(13.0))
+                                            .strong()
+                                            .color(STATUS_BADGE_FG),
                                     );
                                 });
                         }
@@ -6234,7 +6350,7 @@ impl LzEditorApp {
                         ("Ctrl+E / S / D / X", "ダイヤモンドカーソル移動 (ビュー時は上下スクロール)"),
                         ("Ctrl+A / F7 / F8", "単語単位の左・右移動"),
                         ("Ctrl+Q+S / Ctrl+Q+D", "行頭・行末移動 (Home / End も可)"),
-                        ("Ctrl+Q+R / Ctrl+Q+C", "ファイル先頭・末尾移動"),
+                        ("Ctrl+Q+R / Ctrl+Q+Ctrl+C", "ファイル先頭・末尾移動"),
                         ("Ctrl+Q+F / Ctrl+F", "検索バーを表示 (Enterで次を検索 / Shift+Enterで前)"),
                         ("Ctrl+L / Ctrl+Shift+L", "連続検索 (次を検索 / 前を検索)"),
                         ("Ctrl+Q+A / Ctrl+H", "検索・置換バーを表示 (1件置換 / 全置換)"),
@@ -6245,7 +6361,9 @@ impl LzEditorApp {
                         ("Ctrl+P / Ctrl+K+V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
                         ("Ctrl+K+D / F10", "上書き保存 / 保存ダイアログ"),
-                        ("Ctrl+K+Q", "現在のバッファを閉じる (未保存時は確認)"),
+                        ("Ctrl+Q → C / Ctrl+K+Q", "現在のバッファを1枚閉じる (未保存時は確認)"),
+                        ("Ctrl+Q → Q", "アプリケーション終了 (未保存時は確認)"),
+                        ("Ctrl+Q → X", "アプリケーション完全終了 (未保存時は確認)"),
                         ("ESC / F9", "2画面ファイラーへ切替 (検索バー表示中は閉じる)"),
                     ],
                     AppMode::Filer => &[
@@ -6259,7 +6377,8 @@ impl LzEditorApp {
                         ("F4 / F5 / F6", "反対側窓へコピー / 移動 / 削除"),
                         ("F8", "ソート順切替（名前/更新/サイズ/拡張子）"),
                         ("ESC / F9", "エディタ画面へ戻る"),
-                        ("F10", "アプリケーション終了"),
+                        ("Ctrl+Q → C", "現在のバッファを1枚閉じる (未保存時は確認)"),
+                        ("Ctrl+Q → Q / X / F10", "アプリケーション終了 / 完全終了"),
                     ],
                 };
                 egui::Grid::new("vz_help_grid")
@@ -9993,7 +10112,239 @@ mod tests {
         assert!(app.cur_buf().rect_selection);
         assert!(app.cur_buf().rect_selection_bounds().is_some());
     }
+
+    #[test]
+    fn test_ctrl_q_two_stroke_quit_force_quit_and_cancel() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let send = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                app.handle_events(ctx);
+                app.render_status_bar(ctx);
+            })
+        };
+
+        // 1. Ctrl+Q enters ^Q- waiting state; Esc cancels without entering Filer
+        let mut app = make_test_app();
+        app.cur_buf_mut().lines = vec!["hello".to_string()];
+        app.cur_buf_mut().set_cursor(0, 0);
+        let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        assert_eq!(app.prefix, PrefixKey::CtrlQ);
+        assert!(app.status_message.contains("^Q-"));
+
+        let _ = send(&mut app, vec![key_ev(Key::Escape, egui::Modifiers::NONE)]);
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert_eq!(app.mode, AppMode::Editor);
+        assert!(app.filer_modal.is_none());
+
+        // 2. Unassigned key cancels ^Q- and does not leak text into buffer
+        let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        assert_eq!(app.prefix, PrefixKey::CtrlQ);
+        let _ = send(
+            &mut app,
+            vec![
+                key_ev(Key::Z, egui::Modifiers::NONE),
+                Event::Text("z".to_string()),
+            ],
+        );
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert_eq!(app.cur_buf().lines, vec!["hello".to_string()]);
+
+        // 3. ^Q -> q (lowercase) and ^Q -> Q (uppercase) on clean buffer emit ViewportCommand::Close
+        for (mods, ch) in [(egui::Modifiers::NONE, "q"), (egui::Modifiers::SHIFT, "Q")] {
+            let mut app = make_test_app();
+            app.cur_buf_mut().dirty = false;
+            let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+            assert_eq!(app.prefix, PrefixKey::CtrlQ);
+            let out = send(
+                &mut app,
+                vec![key_ev(Key::Q, mods), Event::Text(ch.to_string())],
+            );
+            assert_eq!(app.prefix, PrefixKey::None);
+            assert!(app.allow_close);
+            assert!(app.filer_modal.is_none());
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(cmds.contains(&egui::ViewportCommand::Close));
+        }
+
+        // 4. ^Q -> q on dirty buffer opens ConfirmQuit modal instead of closing immediately
+        let mut dirty_app = make_test_app();
+        dirty_app.cur_buf_mut().lines = vec!["unsaved".to_string()];
+        dirty_app.cur_buf_mut().set_cursor(0, 0);
+        dirty_app.cur_buf_mut().dirty = true;
+        let _ = send(&mut dirty_app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        let out = send(
+            &mut dirty_app,
+            vec![
+                key_ev(Key::Q, egui::Modifiers::NONE),
+                Event::Text("q".to_string()),
+            ],
+        );
+        assert_eq!(dirty_app.prefix, PrefixKey::None);
+        assert!(!dirty_app.allow_close);
+        assert!(matches!(dirty_app.filer_modal, Some(FilerModal::ConfirmQuit)));
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!cmds.contains(&egui::ViewportCommand::Close));
+        assert_eq!(dirty_app.cur_buf().lines, vec!["unsaved".to_string()]);
+
+        // 5. ^Q -> x (lowercase), ^Q -> X (uppercase), and ^Q -> Ctrl+X (Event::Cut) force-quit
+        for events in [
+            vec![
+                key_ev(Key::X, egui::Modifiers::NONE),
+                Event::Text("x".to_string()),
+            ],
+            vec![
+                key_ev(Key::X, egui::Modifiers::SHIFT),
+                Event::Text("X".to_string()),
+            ],
+            vec![Event::Cut],
+        ] {
+            let mut app = make_test_app();
+            app.cur_buf_mut().dirty = false;
+            let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+            assert_eq!(app.prefix, PrefixKey::CtrlQ);
+            let out = send(&mut app, events);
+            assert_eq!(app.prefix, PrefixKey::None);
+            assert!(app.allow_close);
+            assert!(app.filer_modal.is_none());
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(cmds.contains(&egui::ViewportCommand::Close));
+        }
+
+        // 6. ^Q -> X on dirty buffer goes through ConfirmQuit modal
+        let mut dirty_app = make_test_app();
+        dirty_app.cur_buf_mut().dirty = true;
+        let _ = send(&mut dirty_app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        let _ = send(
+            &mut dirty_app,
+            vec![
+                key_ev(Key::X, egui::Modifiers::SHIFT),
+                Event::Text("X".to_string()),
+            ],
+        );
+        assert!(!dirty_app.allow_close);
+        assert!(matches!(dirty_app.filer_modal, Some(FilerModal::ConfirmQuit)));
+
+        // 7. Filer mode also supports ^Q -> Q / X
+        let mut filer_app = make_test_app();
+        filer_app.cur_buf_mut().dirty = false;
+        filer_app.enter_filer();
+        assert_eq!(filer_app.mode, AppMode::Filer);
+        let _ = send(&mut filer_app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        assert_eq!(filer_app.prefix, PrefixKey::CtrlQ);
+        let out = send(&mut filer_app, vec![key_ev(Key::X, egui::Modifiers::NONE)]);
+        assert!(filer_app.allow_close);
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn test_ctrl_q_c_close_buffer_clean_dirty_and_last_tab() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let send = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.handle_events(ctx);
+            });
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.lines = vec!["first buffer".to_string()];
+        app.buffers[0].buffer.file_path = Some(PathBuf::from("/tmp/first.txt"));
+        app.buffers[0].buffer.dirty = false;
+
+        let mut second = TextBuffer::new();
+        second.lines = vec!["second buffer".to_string()];
+        second.file_path = Some(PathBuf::from("/tmp/second.txt"));
+        second.dirty = false;
+        app.buffers.push(BufferSlot::new(second));
+        app.active_buf = 1;
+        assert_eq!(app.buffers.len(), 2);
+
+        // 1. ^Q -> c (lowercase) closes active clean tab without leaking 'c'
+        send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        assert_eq!(app.prefix, PrefixKey::CtrlQ);
+        send(
+            &mut app,
+            vec![
+                key_ev(Key::C, egui::Modifiers::NONE),
+                Event::Text("c".to_string()),
+            ],
+        );
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.cur_buf().lines, vec!["first buffer".to_string()]);
+
+        // 2. ^Q -> C (uppercase) on last clean tab resets to a fresh empty [無題] buffer
+        send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        send(
+            &mut app,
+            vec![
+                key_ev(Key::C, egui::Modifiers::SHIFT),
+                Event::Text("C".to_string()),
+            ],
+        );
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.cur_buf().display_name(), "[無題]");
+        assert_eq!(app.cur_buf().lines, vec![String::new()]);
+        assert!(!app.cur_buf().dirty);
+
+        // 3. ^Q -> c on dirty buffer opens ConfirmCloseBuffer modal
+        app.cur_buf_mut().insert_text("unsaved tab");
+        assert!(app.cur_buf().dirty);
+        send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        send(
+            &mut app,
+            vec![
+                key_ev(Key::C, egui::Modifiers::NONE),
+                Event::Text("c".to_string()),
+            ],
+        );
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::ConfirmCloseBuffer { buf_idx: 0, .. })
+        ));
+        assert_eq!(app.cur_buf().lines, vec!["unsaved tab".to_string()]);
+
+        // 4. ^Q -> Ctrl+C (Event::Copy) still preserves VZ doc-end jump
+        app.filer_modal = None;
+        app.cur_buf_mut().lines = vec!["line 1".to_string(), "line 2".to_string()];
+        app.cur_buf_mut().set_cursor(0, 0);
+        send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
+        send(&mut app, vec![Event::Copy]);
+        assert_eq!(app.prefix, PrefixKey::None);
+        assert_eq!((app.cur_buf().cursor_line, app.cur_buf().cursor_col), (1, 6));
+    }
 }
+
 
 
 

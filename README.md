@@ -71,6 +71,8 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Closing the window or quitting with unsaved changes opens a PC-98 confirmation modal listing all modified buffers (`[Y]` Save all & quit / `[N]` Quit without saving / `[ESC]` Cancel), and `Ctrl+K+Q` prompts before closing a dirty buffer. Automatically synchronizes the OS window decoration / titlebar to dark theme on Wayland & GNOME so the frame blends seamlessly with the deep navy canvas.
 - **I-Beam Cursor, Mouse Drag Selection & Rectangular (Box) Selection / Iビームカーソル・マウスドラッグ選択・矩形選択 (v0.4.1)**  
   Hovering or dragging in the editor text area (excluding the line-number gutter, suppressed while modals are open) switches to an I-beam (`Text`) cursor. Left-drag or `Shift+Click` selects normal text ranges, while `Alt+Drag` (`Ctrl+Alt+Drag` on Linux WMs) or `Alt+Shift+Arrow` enters display-column-based rectangular (box) selection (full-width = 2 cols, half-width = 1 col) with yellow highlight and single-Undo `Ctrl+C` / `Ctrl+X` / `Delete` / `BackSpace` bulk editing.
+- **Two-Stroke `^Q` Quit & Buffer-Close Commands / `^Q` プレフィックス2ストローク終了・バッファ閉じコマンド (v0.4.2)**  
+  Pressing `Ctrl+Q` enters the `^Q-` prefix waiting state (displayed in the status bar; cancel with `ESC` or any unassigned key): `^Q` → `Q` quits the app (with unsaved confirmation modal; isolated for future resident/hide mode), `^Q` → `X` performs a full quit, and `^Q` → `C` closes the active buffer tab (prompting on unsaved changes and resetting to a fresh empty `[無題]` buffer when closing the last tab).
 
 ---
 
@@ -88,7 +90,7 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl+C` / `Ctrl+X` | Copy / Cut active selection (normal or rectangular) | 選択範囲のコピー / 切り取り（通常・矩形対応） |
 | `Ctrl+A` / `F7` / `F8` | Move word Left / Right (JP & ASCII aware) | 単語単位の左・右移動（日本語・英数対応） |
 | `Ctrl+Q+S` / `Ctrl+Q+D` | Line start / Line end (`Home` / `End`) | 行頭・行末移動（`Home` / `End` も可） |
-| `Ctrl+Q+R` / `Ctrl+Q+C` | Document top / bottom | ファイル先頭・末尾移動 |
+| `Ctrl+Q+R` / `Ctrl+Q+Ctrl+C` | Document top / bottom | ファイル先頭・末尾移動 |
 | `Ctrl+Q+F` / `Ctrl+F` | Open bottom search bar (`Enter`: next, `Shift+Enter`: prev) | 画面下部に検索バー表示（`Enter` で次を検索） |
 | `Ctrl+L` (`Ctrl+Shift+L`) | Repeat search next (previous) | 連続検索（次を検索 / 前を検索） |
 | `Ctrl+Q+A` / `Ctrl+H` | Open search & replace bar (1-by-1 / Replace All) | 検索・置換バー表示（1件置換・全置換） |
@@ -99,7 +101,9 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl+P` / `Ctrl+K+V` / `Alt+P` | Toggle Markdown Edit / View mode | Markdown 編集 / ビュー（プレビュー）切替 |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset | フォントサイズ拡大・縮小・リセット |
 | `Ctrl+K+D` / `F10` | Save / Save As dialog | 上書き保存 / 名前を付けて保存 |
-| `Ctrl+K+Q` | Close current buffer (with unsaved confirmation) | 現在のバッファを閉じる（未保存時は確認） |
+| `Ctrl+Q` → `C` / `Ctrl+K+Q` | Close current buffer tab (unsaved confirmation; last tab resets to empty) | 現在のバッファ（タブ）を1枚閉じる（未保存時は確認、最後の1枚は空の新規バッファ） |
+| `Ctrl+Q` → `Q` | Quit application (with unsaved confirmation) | アプリケーション終了（未保存時は確認） |
+| `Ctrl+Q` → `X` | Full quit application (with unsaved confirmation) | アプリケーション完全終了（未保存時は確認） |
 | `ESC` / `F9` | Switch to 2-Pane Filer (closes search bar first) | 2画面ファイラーへ切替（検索バー表示中は閉じる） |
 | `F1` | Toggle keybinding help | キーバインドヘルプ表示 |
 | `F2` / `F3` | New buffer / Open file dialog | 新規バッファ / ファイルを開く |
@@ -192,7 +196,7 @@ cp target/release/lz ./lz
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.4.1）
+### Completed / 実装済み（〜 v0.4.2）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -200,6 +204,7 @@ cp target/release/lz ./lz
 - [x] **v0.3.0**: VZ-style search & replace bar (`Ctrl+Q+F` / `Ctrl+F`, `Ctrl+L`, `Ctrl+Q+A` / `Ctrl+H`) with live editor highlights, 1-by-1 replace, atomic Replace All, and native GNOME Wayland Adwaita CSD window title rendering
 - [x] **v0.4.0**: PC-98 Settings dialog & `~/.config/lz-editor/config.toml` persistence, `80×24` text-grid window auto-sizing, newline (`↵`) / full-width space (`□`) / tab (`›`) markers & right-edge word wrap, `Shift + Cursor` range selection with PC-98 bright yellow highlight, unsaved-changes quit/close confirmation modal, and forced Wayland dark window-frame theme sync
 - [x] **v0.4.1**: I-beam text cursor in editor body (with modal suppression), mouse drag & `Shift+Click` range selection, and display-column rectangular (box) selection (`Alt+Drag` / `Ctrl+Alt+Drag` / `Alt+Shift+Arrow`) with single-Undo bulk copy (`Ctrl+C`), cut (`Ctrl+X`), and delete (`Delete`/`BackSpace`)
+- [x] **v0.4.2**: Two-stroke `^Q` prefix commands (`^Q-` status bar indicator, `^Q Q` quit, `^Q X` full quit, `^Q C` close current buffer tab with unsaved confirmation and empty-buffer reset)
 
 ### Planned / 今後の予定
 
