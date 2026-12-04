@@ -5,6 +5,18 @@ GitHub Actions のリリースワークフロー（`.github/workflows/release.ym
 
 ---
 
+## [v0.5.1] - 2026-12-04
+
+### 不具合修正（Wayland / GNOME 常駐モード対応強化）
+
+- **`-z` / `--daemon` 起動時の初期非表示を確実化**
+  - `ViewportBuilder::with_visible(false)` に加え、`update()` の初回フレームでも `Visible(false)` と `Minimized(true)` を明示送信するよう修正しました。
+- **常駐モード中の `^Q Q` / `×` ボタンによる意図しないプロセス終了を防止**
+  - 明示的な完全終了フラグ（`force_quit`）を導入し、常駐モード ON かつ `!force_quit` の間に `close_requested()` を検知した場合は必ず `ViewportCommand::CancelClose` を送信して終了を阻止します。
+  - 隠蔽時は Wayland 環境で `Visible(false)` が効かない場合に備えて `Minimized(true)` を併用し、再表示（`SHOW` / `TOGGLE`）時は `Visible(true)`・`Minimized(false)`・`Focus` を送信します。
+
+---
+
 ## [v0.5.0] - 2026-12-04
 
 ### 新機能・改善

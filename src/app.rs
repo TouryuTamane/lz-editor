@@ -424,6 +424,8 @@ pub struct LzEditorApp {
     ipc_handle: Option<IpcHandle>,
     session_resident: bool,
     window_visible: bool,
+    force_quit: bool,
+    initial_hide_pending: bool,
 }
 
 impl LzEditorApp {
@@ -534,6 +536,8 @@ impl LzEditorApp {
             ipc_handle,
             session_resident: force_resident,
             window_visible: !start_hidden,
+            force_quit: false,
+            initial_hide_pending: start_hidden,
         }
     }
 
@@ -1233,12 +1237,15 @@ impl LzEditorApp {
         self.prefix = PrefixKey::None;
         self.window_visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
+        self.initial_hide_pending = false;
         self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
@@ -1277,13 +1284,13 @@ impl LzEditorApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.allow_close {
-            return;
-        }
-        // In TSR resident mode, clicking the window X button hides the window instead of exiting.
-        if self.is_resident_mode() {
+        // In TSR resident mode, always cancel close and hide unless explicit force_quit is set.
+        if self.is_resident_mode() && !self.force_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
+            return;
+        }
+        if self.force_quit || self.allow_close {
             return;
         }
         if !self.has_any_dirty_buffer() {
@@ -1454,6 +1461,7 @@ impl LzEditorApp {
 
         self.pending_save_buf_idx = None;
         self.pending_save_action = None;
+        self.force_quit = true;
         self.allow_close = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1496,6 +1504,7 @@ impl LzEditorApp {
         if self.has_any_dirty_buffer() {
             self.filer_modal = Some(FilerModal::ConfirmQuit);
         } else {
+            self.force_quit = true;
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -7969,6 +7978,7 @@ impl LzEditorApp {
                     self.continue_save_and_quit(ctx);
                 } else if do_discard_and_quit {
                     keep_modal = false;
+                    self.force_quit = true;
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if do_cancel {
@@ -8409,6 +8419,10 @@ fn detect_system_window_theme() -> egui::SystemTheme {
 impl LzEditorApp {
     /// One full UI frame (shared by `eframe::App::update` and headless input-simulation tests).
     fn run_frame(&mut self, ctx: &egui::Context) {
+        if self.initial_hide_pending {
+            self.initial_hide_pending = false;
+            self.hide_window(ctx);
+        }
         self.poll_ipc(ctx);
         self.poll_dialog(ctx);
         self.handle_viewport_close_request(ctx);
@@ -8511,6 +8525,8 @@ mod tests {
             ipc_handle: None,
             session_resident: false,
             window_visible: true,
+            force_quit: false,
+            initial_hide_pending: false,
         }
     }
 
@@ -10771,6 +10787,24 @@ mod tests {
             })
         };
 
+        // 0. Daemon startup (-z / --daemon) enforces hide on first update frame
+        let mut daemon_app = make_test_app();
+        daemon_app.session_resident = true;
+        daemon_app.window_visible = false;
+        daemon_app.initial_hide_pending = true;
+        let out_init = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| daemon_app.run_frame(ctx),
+        );
+        assert!(!daemon_app.initial_hide_pending);
+        assert!(!daemon_app.window_visible);
+        let init_cmds = &out_init.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(init_cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(init_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+
         let mut app = make_test_app();
         app.set_resident_mode(true);
         assert!(app.is_resident_mode());
@@ -10780,23 +10814,26 @@ mod tests {
         assert!(app.cur_buf().dirty);
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::NONE)]);
+        assert!(!app.force_quit);
         assert!(!app.allow_close);
         assert!(!app.window_visible);
         assert!(app.filer_modal.is_none());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(cmds.contains(&egui::ViewportCommand::Minimized(true)));
         assert!(!cmds.contains(&egui::ViewportCommand::Close));
 
-        // 2. IPC Toggle restores window visibility with Focus
+        // 2. IPC Toggle restores window visibility with Minimized(false) + Focus
         let out_show = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_ipc_command(ctx, IpcCommand::Toggle);
         });
         assert!(app.window_visible);
         let show_cmds = &out_show.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(show_cmds.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(show_cmds.contains(&egui::ViewportCommand::Minimized(false)));
         assert!(show_cmds.contains(&egui::ViewportCommand::Focus));
 
-        // 3. OS close button (X) cancels close and hides window in resident mode
+        // 3. OS close button (X) cancels close and hides window in resident mode when !force_quit
         let mut close_raw = egui::RawInput {
             screen_rect: screen,
             ..Default::default()
@@ -10810,16 +10847,19 @@ mod tests {
         let out_x = ctx.run(close_raw, |ctx| {
             app.handle_viewport_close_request(ctx);
         });
+        assert!(!app.force_quit);
         assert!(!app.allow_close);
         assert!(!app.window_visible);
         let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(x_cmds.contains(&egui::ViewportCommand::CancelClose));
         assert!(x_cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(x_cmds.contains(&egui::ViewportCommand::Minimized(true)));
 
         // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close when clean)
         app.window_visible = true;
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let _ = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::NONE)]);
+        assert!(!app.force_quit);
         assert!(!app.allow_close);
         assert!(matches!(app.filer_modal, Some(FilerModal::ConfirmQuit)));
 
@@ -10827,6 +10867,7 @@ mod tests {
         app.cur_buf_mut().dirty = false;
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out_force = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::SHIFT)]);
+        assert!(app.force_quit);
         assert!(app.allow_close);
         let force_cmds = &out_force.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(force_cmds.contains(&egui::ViewportCommand::Close));
