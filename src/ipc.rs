@@ -13,6 +13,11 @@ pub enum IpcCommand {
     Open(PathBuf),
     Show,
     Toggle,
+    NewBuffer,
+    Hide,
+    ForceQuit,
+    ChildHidden,
+    QuitDaemon,
 }
 
 impl IpcCommand {
@@ -21,6 +26,11 @@ impl IpcCommand {
             IpcCommand::Open(path) => format!("OPEN {}", path.to_string_lossy()),
             IpcCommand::Show => "SHOW".to_string(),
             IpcCommand::Toggle => "TOGGLE".to_string(),
+            IpcCommand::NewBuffer => "NEW_BUFFER".to_string(),
+            IpcCommand::Hide => "HIDE".to_string(),
+            IpcCommand::ForceQuit => "FORCE_QUIT".to_string(),
+            IpcCommand::ChildHidden => "CHILD_HIDDEN".to_string(),
+            IpcCommand::QuitDaemon => "QUIT_DAEMON".to_string(),
         }
     }
 
@@ -34,6 +44,21 @@ impl IpcCommand {
         }
         if trimmed.eq_ignore_ascii_case("TOGGLE") {
             return Some(IpcCommand::Toggle);
+        }
+        if trimmed.eq_ignore_ascii_case("NEW_BUFFER") {
+            return Some(IpcCommand::NewBuffer);
+        }
+        if trimmed.eq_ignore_ascii_case("HIDE") {
+            return Some(IpcCommand::Hide);
+        }
+        if trimmed.eq_ignore_ascii_case("FORCE_QUIT") {
+            return Some(IpcCommand::ForceQuit);
+        }
+        if trimmed.eq_ignore_ascii_case("CHILD_HIDDEN") {
+            return Some(IpcCommand::ChildHidden);
+        }
+        if trimmed.eq_ignore_ascii_case("QUIT_DAEMON") {
+            return Some(IpcCommand::QuitDaemon);
         }
         if let Some(rest) = trimmed
             .strip_prefix("OPEN ")
@@ -56,6 +81,13 @@ pub struct CliArgs {
     pub show_help: bool,
     pub show_version: bool,
     pub files: Vec<PathBuf>,
+    // Internal flags used between the resident parent daemon and `--gui-child` process
+    pub gui_child: bool,
+    pub parent_sock: Option<PathBuf>,
+    pub child_sock: Option<PathBuf>,
+    pub session_file: Option<PathBuf>,
+    pub new_buffer: bool,
+    pub confirm_quit: bool,
 }
 
 impl CliArgs {
@@ -66,8 +98,9 @@ impl CliArgs {
     {
         let mut parsed = Self::default();
         let mut positional_only = false;
+        let mut iter = args.into_iter();
 
-        for raw in args {
+        while let Some(raw) = iter.next() {
             let arg = raw.as_ref();
             if positional_only {
                 parsed.files.push(PathBuf::from(arg));
@@ -80,6 +113,24 @@ impl CliArgs {
                 "--x11" => parsed.x11 = true,
                 "-h" | "--help" => parsed.show_help = true,
                 "-V" | "--version" => parsed.show_version = true,
+                "--gui-child" => parsed.gui_child = true,
+                "--new-buffer" => parsed.new_buffer = true,
+                "--confirm-quit" => parsed.confirm_quit = true,
+                "--parent-sock" => {
+                    if let Some(val) = iter.next() {
+                        parsed.parent_sock = Some(PathBuf::from(val.as_ref()));
+                    }
+                }
+                "--child-sock" => {
+                    if let Some(val) = iter.next() {
+                        parsed.child_sock = Some(PathBuf::from(val.as_ref()));
+                    }
+                }
+                "--session-file" => {
+                    if let Some(val) = iter.next() {
+                        parsed.session_file = Some(PathBuf::from(val.as_ref()));
+                    }
+                }
                 other => {
                     parsed.files.push(PathBuf::from(other));
                 }
@@ -152,6 +203,12 @@ pub fn default_socket_path() -> PathBuf {
         })
         .collect();
     PathBuf::from(format!("/tmp/lz-editor-{safe_user}.sock"))
+}
+
+/// Derive a dedicated control socket path for a spawned `--gui-child` process.
+pub fn child_socket_path_for(parent_socket: &Path, seq: u64) -> PathBuf {
+    let parent_pid = std::process::id();
+    parent_socket.with_extension(format!("child-{parent_pid}-{seq}.sock"))
 }
 
 /// Try to connect to an existing `lz` instance and forward `commands`.
@@ -288,6 +345,16 @@ mod tests {
             IpcCommand::parse_wire_line("open /etc/hosts"),
             Some(IpcCommand::Open(PathBuf::from("/etc/hosts")))
         );
+        for cmd in [
+            IpcCommand::NewBuffer,
+            IpcCommand::Hide,
+            IpcCommand::ForceQuit,
+            IpcCommand::ChildHidden,
+            IpcCommand::QuitDaemon,
+        ] {
+            assert_eq!(IpcCommand::parse_wire_line(&cmd.to_wire_line()), Some(cmd));
+        }
+
         assert_eq!(IpcCommand::parse_wire_line("OPEN   "), None);
         assert_eq!(IpcCommand::parse_wire_line(""), None);
         assert_eq!(IpcCommand::parse_wire_line("UNKNOWN"), None);
@@ -337,6 +404,29 @@ mod tests {
         assert!(x11_args.x11);
         assert!(x11_args.daemon);
         assert_eq!(x11_args.files, vec![PathBuf::from("notes.md")]);
+
+        let child_args = CliArgs::parse([
+            "--gui-child",
+            "--parent-sock",
+            "/tmp/parent.sock",
+            "--child-sock",
+            "/tmp/child.sock",
+            "--session-file",
+            "/tmp/lz.session",
+            "--new-buffer",
+            "--confirm-quit",
+            "extra.txt",
+        ]);
+        assert!(child_args.gui_child);
+        assert_eq!(child_args.parent_sock, Some(PathBuf::from("/tmp/parent.sock")));
+        assert_eq!(child_args.child_sock, Some(PathBuf::from("/tmp/child.sock")));
+        assert_eq!(
+            child_args.session_file,
+            Some(PathBuf::from("/tmp/lz.session"))
+        );
+        assert!(child_args.new_buffer);
+        assert!(child_args.confirm_quit);
+        assert_eq!(child_args.files, vec![PathBuf::from("extra.txt")]);
     }
 
     #[test]

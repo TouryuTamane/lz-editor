@@ -14,11 +14,12 @@ use crate::filer::{
     copy_entry, create_dir, create_file, delete_entry, format_size, move_entry, rename_entry,
     ActivePane, FileEntry, FilerState,
 };
-use crate::ipc::{IpcCommand, IpcHandle};
+use crate::ipc::{self, BoundIpcListener, IpcCommand, IpcHandle};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
-use crate::tray::{TrayCommand, TrayHandle};
+use crate::session::{SavedBufferState, SessionSnapshot};
+use crate::tray::TrayCommand;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -27,7 +28,6 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
 
 // --- Font Size Scaling Constants ---
 const FONT_SIZE_STEP: f32 = 2.0;
@@ -422,76 +422,40 @@ pub struct LzEditorApp {
     filer_modal: Option<FilerModal>,
     search: SearchState,
 
-    // Single-instance IPC & TSR resident mode state
+    // Single-instance IPC & TSR resident child-process state
     ipc_handle: Option<IpcHandle>,
-    shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
-    session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
+    is_gui_child: bool,
+    parent_sock: Option<PathBuf>,
+    session_file: Option<PathBuf>,
     session_resident: bool,
     window_visible: bool,
-    hiding_to_tray: bool,
     force_quit: bool,
-    initial_hide_pending: bool,
+    exit_process_on_close: bool,
+    child_exited_hidden: bool,
+    child_exited_quit_daemon: bool,
     raise_frames: u8,
     raise_level_active: bool,
-    tray_handle: Option<TrayHandle>,
-    tray_enabled: bool,
-    tray_spawn_failed: bool,
 }
 
-/// Complete in-process editor state preserved across OS window destroy/recreate cycles
-/// in TSR resident mode so every toggle creates a fresh native window that Wayland/GNOME
-/// maps directly to the foreground.
-pub struct ResidentSession {
-    mode: AppMode,
-    buffers: Vec<BufferSlot>,
-    active_buf: usize,
-    filer: FilerState,
-    status_message: String,
-    internal_clipboard: String,
-    config: AppConfig,
-    config_path: Option<PathBuf>,
-    font_size: f32,
-    line_height: f32,
-    search: SearchState,
-    session_resident: bool,
-    ipc_handle: Option<IpcHandle>,
-    tray_handle: Option<TrayHandle>,
-}
-
-impl ResidentSession {
-    pub fn has_any_dirty_buffer(&self) -> bool {
-        self.buffers.iter().any(|slot| slot.buffer.dirty)
-    }
-
-    pub fn config(&self) -> &AppConfig {
-        &self.config
-    }
-
-    pub fn take_ipc_handle(&mut self) -> Option<IpcHandle> {
-        self.ipc_handle.take()
-    }
-
-    pub fn take_tray_handle(&mut self) -> Option<TrayHandle> {
-        self.tray_handle.take()
-    }
+#[derive(Debug, Clone, Default)]
+pub struct GuiChildOptions {
+    pub is_gui_child: bool,
+    pub parent_sock: Option<PathBuf>,
+    pub session_file: Option<PathBuf>,
+    pub open_new_buffer: bool,
+    pub confirm_quit: bool,
 }
 
 const RAISE_PULSE_FRAMES: u8 = 3;
 
 impl LzEditorApp {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_files: Vec<PathBuf>,
         mut config: AppConfig,
         font_defs: egui::FontDefinitions,
-        ipc_handle: Option<IpcHandle>,
-        tray_handle: Option<TrayHandle>,
-        shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
-        session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
-        force_resident: bool,
-        open_new_buffer_on_start: bool,
-        confirm_quit_on_start: bool,
+        bound_ipc: Option<BoundIpcListener>,
+        child_opts: GuiChildOptions,
     ) -> Self {
         config.sanitize();
         cc.egui_ctx.set_fonts(font_defs);
@@ -502,49 +466,17 @@ impl LzEditorApp {
             o.zoom_with_keyboard = false;
         });
 
-        if let Ok(mut guard) = shared_egui_ctx.lock() {
-            *guard = Some(cc.egui_ctx.clone());
-        }
+        let ipc_ctx = cc.egui_ctx.clone();
+        let ipc_handle = bound_ipc.map(|listener| {
+            listener.spawn(move || {
+                ipc_ctx.request_repaint();
+            })
+        });
 
-        let mut status_message = String::from(
+        let status_message = String::from(
             "VZ互換: ^E/^S/^D/^X移動  ^Q^F検索  ^Q^A置換  ^Q P印刷  ^Q Q終了  ESCファイラー  F1ヘルプ",
         );
-        let mut initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-        let mut buffers: Vec<BufferSlot> = Vec::new();
-        for path in initial_files {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() && parent.exists() {
-                    initial_dir = parent.to_path_buf();
-                }
-            }
-            let buf = match TextBuffer::from_file(&path) {
-                Ok(buf) => {
-                    status_message = format!("読み込みました: {}", path.display());
-                    buf
-                }
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        let mut buf = TextBuffer::new();
-                        buf.file_path = Some(path.clone());
-                        status_message = format!("新規ファイル: {}", path.display());
-                        buf
-                    } else {
-                        status_message = format!("読み込みエラー: {e}");
-                        TextBuffer::new()
-                    }
-                }
-            };
-            buffers.push(BufferSlot::new(buf));
-        }
-        let mut active_buf = 0;
-        if buffers.is_empty() {
-            buffers.push(BufferSlot::new(TextBuffer::new()));
-        } else if open_new_buffer_on_start {
-            buffers.push(BufferSlot::new(TextBuffer::new()));
-            active_buf = buffers.len() - 1;
-            status_message = "新規ファイル [無題] を開きました".to_string();
-        }
+        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         let base_font = config.base_font_size;
         let cols_str = config.window_cols.to_string();
@@ -552,11 +484,12 @@ impl LzEditorApp {
         let initial_rows = config.window_rows as usize;
         let initial_cols = config.window_cols as usize;
         let window_theme = detect_system_window_theme();
+        let is_gui_child = child_opts.is_gui_child;
 
         let mut app = Self {
             mode: AppMode::Editor,
-            buffers,
-            active_buf,
+            buffers: vec![BufferSlot::new(TextBuffer::new())],
+            active_buf: 0,
             filer: FilerState::new(initial_dir),
             prefix: PrefixKey::None,
             status_message,
@@ -591,149 +524,163 @@ impl LzEditorApp {
             filer_modal: None,
             search: SearchState::new(),
             ipc_handle,
-            shared_egui_ctx,
-            session_return_slot,
-            session_resident: force_resident,
+            is_gui_child,
+            parent_sock: child_opts.parent_sock,
+            session_file: child_opts.session_file,
+            session_resident: is_gui_child,
             window_visible: true,
-            hiding_to_tray: false,
             force_quit: false,
-            initial_hide_pending: false,
+            exit_process_on_close: true,
+            child_exited_hidden: false,
+            child_exited_quit_daemon: false,
             raise_frames: 0,
             raise_level_active: false,
-            tray_handle,
-            tray_enabled: true,
-            tray_spawn_failed: false,
         };
-        app.sync_tray_icon(&cc.egui_ctx);
-        if confirm_quit_on_start {
+
+        let mut restored_session = false;
+        if let Some(sess_path) = app.session_file.clone() {
+            if let Ok(snap) = SessionSnapshot::load(&sess_path) {
+                app.restore_from_session_snapshot(snap);
+                restored_session = true;
+            }
+        }
+
+        if !initial_files.is_empty() {
+            if !restored_session {
+                app.buffers.clear();
+            }
+            for path in initial_files {
+                if !restored_session {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() && parent.exists() {
+                            app.filer = FilerState::new(parent.to_path_buf());
+                        }
+                    }
+                }
+                app.open_file_in_buffer(path);
+                app.mode = AppMode::Editor;
+            }
+            if app.buffers.is_empty() {
+                app.buffers.push(BufferSlot::new(TextBuffer::new()));
+                app.active_buf = 0;
+            }
+        }
+
+        if child_opts.open_new_buffer {
+            let single_pristine_untitled = app.buffers.len() == 1
+                && app.buffers[0].buffer.file_path.is_none()
+                && !app.buffers[0].buffer.dirty
+                && app.buffers[0].buffer.lines.len() == 1
+                && app.buffers[0].buffer.lines[0].is_empty();
+            if !single_pristine_untitled {
+                app.new_empty_buffer();
+            }
+            app.mode = AppMode::Editor;
+        }
+
+        if child_opts.confirm_quit {
             app.request_force_quit(&cc.egui_ctx);
         }
+
         app
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_resident_session(
-        cc: &eframe::CreationContext<'_>,
-        mut session: ResidentSession,
-        font_defs: egui::FontDefinitions,
-        pending_files: Vec<PathBuf>,
-        ipc_handle: Option<IpcHandle>,
-        tray_handle: Option<TrayHandle>,
-        shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
-        session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
-        open_new_buffer_on_start: bool,
-        confirm_quit_on_start: bool,
-    ) -> Self {
-        session.config.sanitize();
-        cc.egui_ctx.set_fonts(font_defs);
-        Self::configure_visuals(&cc.egui_ctx);
-        cc.egui_ctx.options_mut(|o| {
-            o.zoom_with_keyboard = false;
-        });
+    pub fn build_session_snapshot(&self) -> SessionSnapshot {
+        let buffers = self
+            .buffers
+            .iter()
+            .map(|slot| SavedBufferState {
+                file_path: slot.buffer.file_path.clone(),
+                text: slot.buffer.lines.join("\n"),
+                dirty: slot.buffer.dirty,
+                cursor_line: slot.buffer.cursor_line,
+                cursor_col: slot.buffer.cursor_col,
+                scroll_y: slot.scroll_y,
+                markdown_view: slot.markdown_view,
+            })
+            .collect();
 
-        if let Ok(mut guard) = shared_egui_ctx.lock() {
-            *guard = Some(cc.egui_ctx.clone());
-        }
-
-        if session.buffers.is_empty() {
-            session.buffers.push(BufferSlot::new(TextBuffer::new()));
-            session.active_buf = 0;
-        } else if session.active_buf >= session.buffers.len() {
-            session.active_buf = session.buffers.len() - 1;
-        }
-
-        let cols_str = session.config.window_cols.to_string();
-        let rows_str = session.config.window_rows.to_string();
-        let initial_rows = session.config.window_rows as usize;
-        let initial_cols = session.config.window_cols as usize;
-        let window_theme = detect_system_window_theme();
-        let ipc_handle = ipc_handle.or(session.ipc_handle);
-        let tray_handle = tray_handle.or(session.tray_handle);
-
-        let mut app = Self {
-            mode: session.mode,
-            buffers: session.buffers,
-            active_buf: session.active_buf,
-            filer: session.filer,
-            prefix: PrefixKey::None,
-            status_message: session.status_message,
-            ime_preedit: String::new(),
-            ime_active: false,
-            last_window_title: String::new(),
-            window_theme,
-            window_theme_applied: false,
-            internal_clipboard: session.internal_clipboard,
-            config: session.config,
-            config_path: session.config_path,
-            font_size: session.font_size,
-            line_height: session.line_height,
-            need_scroll_to_cursor: true,
-            last_visible_lines: initial_rows,
-            last_wrap_cols: initial_cols,
-            last_filer_visible_rows: 20,
-            mouse_selecting: false,
-            open_menu: None,
-            menu_selected_idx: 0,
-            show_help: false,
-            show_about: false,
-            show_settings: false,
-            settings_cols_input: cols_str,
-            settings_rows_input: rows_str,
-            settings_feedback: String::new(),
-            pending_dialog: None,
-            pending_save_buf_idx: None,
-            pending_save_action: None,
-            allow_close: false,
-            inline_prompt: None,
-            filer_modal: None,
-            search: session.search,
-            ipc_handle,
-            shared_egui_ctx,
-            session_return_slot,
-            session_resident: session.session_resident,
-            window_visible: true,
-            hiding_to_tray: false,
-            force_quit: false,
-            initial_hide_pending: false,
-            raise_frames: 0,
-            raise_level_active: false,
-            tray_handle,
-            tray_enabled: true,
-            tray_spawn_failed: false,
-        };
-
-        for path in pending_files {
-            app.open_file_in_buffer(path);
-            app.mode = AppMode::Editor;
-        }
-        if open_new_buffer_on_start {
-            app.new_empty_buffer();
-            app.mode = AppMode::Editor;
-        }
-        app.sync_tray_icon(&cc.egui_ctx);
-        if confirm_quit_on_start {
-            app.request_force_quit(&cc.egui_ctx);
-        }
-        app
-    }
-
-    fn take_resident_session(&mut self) -> ResidentSession {
-        ResidentSession {
-            mode: self.mode,
-            buffers: std::mem::take(&mut self.buffers),
+        SessionSnapshot {
             active_buf: self.active_buf,
-            filer: std::mem::replace(&mut self.filer, FilerState::new(PathBuf::from("."))),
-            status_message: std::mem::take(&mut self.status_message),
-            internal_clipboard: std::mem::take(&mut self.internal_clipboard),
-            config: self.config.clone(),
-            config_path: self.config_path.take(),
+            mode_is_filer: self.mode == AppMode::Filer,
+            filer_left_dir: self.filer.left.current_dir.clone(),
+            filer_right_dir: self.filer.right.current_dir.clone(),
             font_size: self.font_size,
-            line_height: self.line_height,
-            search: std::mem::replace(&mut self.search, SearchState::new()),
-            session_resident: self.session_resident,
-            ipc_handle: self.ipc_handle.take(),
-            tray_handle: self.tray_handle.take(),
+            internal_clipboard: self.internal_clipboard.clone(),
+            buffers,
         }
+    }
+
+    pub fn restore_from_session_snapshot(&mut self, snap: SessionSnapshot) {
+        if !snap.buffers.is_empty() {
+            let mut restored = Vec::with_capacity(snap.buffers.len());
+            for saved in snap.buffers {
+                let mut buf = if !saved.dirty {
+                    if let Some(ref path) = saved.file_path {
+                        TextBuffer::from_file(path).unwrap_or_else(|_| {
+                            let mut b = TextBuffer::new();
+                            let mut lines: Vec<String> =
+                                saved.text.split('\n').map(String::from).collect();
+                            if lines.is_empty() {
+                                lines.push(String::new());
+                            }
+                            b.lines = lines;
+                            b.file_path = Some(path.clone());
+                            b.revision = 1;
+                            b
+                        })
+                    } else {
+                        TextBuffer::new()
+                    }
+                } else {
+                    let mut b = TextBuffer::new();
+                    let mut lines: Vec<String> =
+                        saved.text.split('\n').map(String::from).collect();
+                    if lines.is_empty() {
+                        lines.push(String::new());
+                    }
+                    b.lines = lines;
+                    b.file_path = saved.file_path;
+                    b.dirty = saved.dirty;
+                    b.revision = 1;
+                    b
+                };
+
+                if buf.file_path.is_none() && !saved.dirty && !saved.text.is_empty() {
+                    let mut lines: Vec<String> =
+                        saved.text.split('\n').map(String::from).collect();
+                    if lines.is_empty() {
+                        lines.push(String::new());
+                    }
+                    buf.lines = lines;
+                    buf.revision = 1;
+                }
+
+                buf.set_cursor(saved.cursor_line, saved.cursor_col);
+                let mut slot = BufferSlot::new(buf);
+                slot.scroll_y = saved.scroll_y;
+                slot.markdown_view = saved.markdown_view;
+                restored.push(slot);
+            }
+            self.buffers = restored;
+            self.active_buf = snap.active_buf.min(self.buffers.len() - 1);
+        }
+
+        self.mode = if snap.mode_is_filer {
+            AppMode::Filer
+        } else {
+            AppMode::Editor
+        };
+        if snap.filer_left_dir.is_dir() {
+            self.filer.left = crate::filer::FilerPane::new(snap.filer_left_dir);
+        }
+        if snap.filer_right_dir.is_dir() {
+            self.filer.right = crate::filer::FilerPane::new(snap.filer_right_dir);
+        }
+        self.font_size = sanitize_font_size(snap.font_size);
+        self.line_height = calc_line_height(self.font_size);
+        self.internal_clipboard = snap.internal_clipboard;
+        self.need_scroll_to_cursor = false;
     }
 
     fn configure_visuals(ctx: &egui::Context) {
@@ -1424,6 +1371,12 @@ impl LzEditorApp {
         }
     }
 
+    fn save_session_if_configured(&self) {
+        if let Some(ref sess_path) = self.session_file {
+            let _ = self.build_session_snapshot().save_atomic(sess_path);
+        }
+    }
+
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.open_menu = None;
         self.show_help = false;
@@ -1431,8 +1384,6 @@ impl LzEditorApp {
         self.show_settings = false;
         self.prefix = PrefixKey::None;
         self.window_visible = false;
-        self.hiding_to_tray = true;
-        self.allow_close = true;
         self.raise_frames = 0;
         if self.raise_level_active {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -1440,9 +1391,37 @@ impl LzEditorApp {
             ));
             self.raise_level_active = false;
         }
-        // Destroy the native OS window and return to the headless tray/IPC standby loop in main.rs.
-        // On the next show/toggle, a fresh native window is created so GNOME/Wayland always maps it
-        // cleanly to the foreground.
+
+        // Persist open files, unsaved buffer contents, and cursor positions for the parent daemon.
+        self.save_session_if_configured();
+
+        if let Some(ref parent_sock) = self.parent_sock {
+            let _ = ipc::try_send_commands(parent_sock, &[IpcCommand::ChildHidden]);
+        } else if !self.is_gui_child && self.is_resident_mode() && self.exit_process_on_close {
+            // Standalone GUI user enabled TSR resident mode in Settings during this session:
+            // save session, release main socket, and hand off to a background `-z` parent daemon.
+            let default_sock = ipc::default_socket_path();
+            let sess_path = crate::session::session_path_for_socket(&default_sock);
+            let _ = self.build_session_snapshot().save_atomic(&sess_path);
+            self.ipc_handle = None;
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg("-z")
+                    .arg("--session-file")
+                    .arg(&sess_path)
+                    .spawn();
+            }
+        }
+
+        // Clean up child control socket before exiting process immediately so Wayland/Mutter
+        // tears down the surface cleanly without any "Application is not responding" prompt.
+        self.ipc_handle = None;
+        self.child_exited_hidden = true;
+        if self.exit_process_on_close {
+            std::process::exit(0);
+        }
+
+        self.allow_close = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
@@ -1467,9 +1446,8 @@ impl LzEditorApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
-        self.initial_hide_pending = false;
-        self.hiding_to_tray = false;
         self.allow_close = false;
+        self.child_exited_hidden = false;
         self.window_visible = true;
         self.raise_frames = RAISE_PULSE_FRAMES;
         self.raise_level_active = true;
@@ -1492,6 +1470,18 @@ impl LzEditorApp {
                     self.show_window(ctx);
                 }
             }
+            IpcCommand::NewBuffer => {
+                self.new_empty_buffer();
+                self.mode = AppMode::Editor;
+                self.show_window(ctx);
+            }
+            IpcCommand::Hide => {
+                self.hide_window(ctx);
+            }
+            IpcCommand::ForceQuit => {
+                self.request_force_quit(ctx);
+            }
+            IpcCommand::ChildHidden | IpcCommand::QuitDaemon => {}
         }
     }
 
@@ -1507,56 +1497,32 @@ impl LzEditorApp {
         }
     }
 
-    fn shutdown_tray(&mut self) {
-        if let Some(mut handle) = self.tray_handle.take() {
-            handle.shutdown();
-        }
-    }
-
     fn finish_quit(&mut self, ctx: &egui::Context) {
-        self.hiding_to_tray = false;
         self.force_quit = true;
         self.allow_close = true;
-        self.shutdown_tray();
+        if let Some(ref sess_path) = self.session_file {
+            let _ = fs::remove_file(sess_path);
+        }
+        if let Some(ref parent_sock) = self.parent_sock {
+            let _ = ipc::try_send_commands(parent_sock, &[IpcCommand::QuitDaemon]);
+        }
+        self.ipc_handle = None;
+        self.child_exited_quit_daemon = true;
+        if self.is_gui_child && self.exit_process_on_close {
+            std::process::exit(0);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();
     }
 
-    fn sync_tray_icon(&mut self, ctx: &egui::Context) {
-        if !self.tray_enabled || self.force_quit || self.allow_close || self.hiding_to_tray {
-            return;
-        }
-        if self.is_resident_mode() {
-            if self.tray_handle.is_none() && !self.tray_spawn_failed {
-                if let Ok(mut guard) = self.shared_egui_ctx.lock() {
-                    if guard.is_none() {
-                        *guard = Some(ctx.clone());
-                    }
-                }
-                match TrayHandle::spawn(Arc::clone(&self.shared_egui_ctx)) {
-                    Ok(handle) => {
-                        self.tray_handle = Some(handle);
-                    }
-                    Err(_) => {
-                        self.tray_spawn_failed = true;
-                    }
-                }
-            }
-        } else if self.tray_handle.is_some() {
-            self.shutdown_tray();
-            self.tray_spawn_failed = false;
-        }
-    }
-
+    #[cfg(test)]
     fn handle_tray_command(&mut self, ctx: &egui::Context, cmd: TrayCommand) {
         match cmd {
             TrayCommand::Toggle => {
                 self.handle_ipc_command(ctx, IpcCommand::Toggle);
             }
             TrayCommand::NewBuffer => {
-                self.new_empty_buffer();
-                self.mode = AppMode::Editor;
-                self.show_window(ctx);
+                self.handle_ipc_command(ctx, IpcCommand::NewBuffer);
             }
             TrayCommand::ForceQuit => {
                 if !self.window_visible && self.has_any_dirty_buffer() {
@@ -1567,38 +1533,26 @@ impl LzEditorApp {
         }
     }
 
-    fn poll_tray(&mut self, ctx: &egui::Context) {
-        let mut pending = Vec::new();
-        if let Some(handle) = &self.tray_handle {
-            while let Some(cmd) = handle.try_recv() {
-                pending.push(cmd);
-            }
-        }
-        for cmd in pending {
-            self.handle_tray_command(ctx, cmd);
-        }
-    }
-
     fn handle_viewport_close_request(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.hiding_to_tray {
-            // Returning to headless tray standby: keep tray & IPC handles intact for on_exit().
+        if self.child_exited_hidden {
             return;
         }
-        // In TSR resident mode, close the OS window and return to headless tray standby
-        // unless explicit force_quit is set.
+        // In TSR resident mode (`--gui-child`), save session, notify parent, and exit(0) cleanly
+        // unless explicit force_quit (`^Q X`) is set.
         if self.is_resident_mode() && !self.force_quit {
             self.hide_window(ctx);
             return;
         }
         if self.force_quit || self.allow_close {
-            self.shutdown_tray();
             return;
         }
         if !self.has_any_dirty_buffer() {
-            self.shutdown_tray();
+            if self.is_gui_child {
+                self.finish_quit(ctx);
+            }
             return;
         }
         // Hold window closure and present PC-98 confirmation dialog listing unsaved buffers.
@@ -8718,14 +8672,8 @@ fn detect_system_window_theme() -> egui::SystemTheme {
 impl LzEditorApp {
     /// One full UI frame (shared by `eframe::App::update` and headless input-simulation tests).
     fn run_frame(&mut self, ctx: &egui::Context) {
-        if self.initial_hide_pending {
-            self.initial_hide_pending = false;
-            self.hide_window(ctx);
-        }
-        self.sync_tray_icon(ctx);
         self.step_raise_pulse(ctx);
         self.poll_ipc(ctx);
-        self.poll_tray(ctx);
         self.poll_dialog(ctx);
         self.handle_viewport_close_request(ctx);
         // Pin keyboard focus to the editor before processing keys so egui's Tab / Arrow focus
@@ -8768,7 +8716,7 @@ impl LzEditorApp {
             ctx.request_repaint();
         } else if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else if !self.window_visible {
+        } else if !self.window_visible || self.ipc_handle.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -8780,17 +8728,7 @@ impl eframe::App for LzEditorApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Ok(mut guard) = self.shared_egui_ctx.lock() {
-            *guard = None;
-        }
-        if self.hiding_to_tray && !self.force_quit {
-            let snapshot = self.take_resident_session();
-            if let Ok(mut slot) = self.session_return_slot.lock() {
-                *slot = Some(snapshot);
-            }
-        } else {
-            self.shutdown_tray();
-        }
+        self.ipc_handle = None;
     }
 }
 
@@ -8841,18 +8779,17 @@ mod tests {
             search: SearchState::new(),
             mouse_selecting: false,
             ipc_handle: None,
-            shared_egui_ctx: Arc::new(Mutex::new(None)),
-            session_return_slot: Arc::new(Mutex::new(None)),
+            is_gui_child: false,
+            parent_sock: None,
+            session_file: None,
             session_resident: false,
             window_visible: true,
-            hiding_to_tray: false,
             force_quit: false,
-            initial_hide_pending: false,
+            exit_process_on_close: false,
+            child_exited_hidden: false,
+            child_exited_quit_daemon: false,
             raise_frames: 0,
             raise_level_active: false,
-            tray_handle: None,
-            tray_enabled: false,
-            tray_spawn_failed: false,
         }
     }
 
@@ -11113,35 +11050,18 @@ mod tests {
             })
         };
 
-        // 0. Daemon startup (-z / --daemon) enforces hide on first update frame if initial_hide_pending
-        let mut daemon_app = make_test_app();
-        daemon_app.session_resident = true;
-        daemon_app.window_visible = false;
-        daemon_app.initial_hide_pending = true;
-        let out_init = ctx.run(
-            egui::RawInput {
-                screen_rect: screen,
-                ..Default::default()
-            },
-            |ctx| daemon_app.run_frame(ctx),
-        );
-        assert!(!daemon_app.initial_hide_pending);
-        assert!(!daemon_app.window_visible);
-        assert!(daemon_app.hiding_to_tray);
-        let init_cmds = &out_init.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(init_cmds.contains(&egui::ViewportCommand::Close));
-
         let mut app = make_test_app();
+        app.is_gui_child = true;
         app.set_resident_mode(true);
         assert!(app.is_resident_mode());
         assert!(app.compute_window_title().contains("[常駐]"));
 
-        // 1. In resident mode, ^Q -> Q destroys OS window to return to headless standby (even with dirty buffer)
+        // 1. In resident mode, ^Q -> Q saves session and exits child cleanly (even with dirty buffer)
         assert!(app.cur_buf().dirty);
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::NONE)]);
         assert!(!app.force_quit);
-        assert!(app.hiding_to_tray);
+        assert!(app.child_exited_hidden);
         assert!(app.allow_close);
         assert!(!app.window_visible);
         assert!(app.filer_modal.is_none());
@@ -11153,13 +11073,13 @@ mod tests {
             app.handle_ipc_command(ctx, IpcCommand::Toggle);
         });
         assert!(app.window_visible);
-        assert!(!app.hiding_to_tray);
+        assert!(!app.child_exited_hidden);
         let show_cmds = &out_show.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(show_cmds.contains(&egui::ViewportCommand::Visible(true)));
         assert!(show_cmds.contains(&egui::ViewportCommand::Minimized(false)));
         assert!(show_cmds.contains(&egui::ViewportCommand::Focus));
 
-        // 3. OS close button (X) hides to headless standby without CancelClose in resident mode when !force_quit
+        // 3. OS close button (X) exits child to tray standby without CancelClose in resident mode when !force_quit
         let mut close_raw = egui::RawInput {
             screen_rect: screen,
             ..Default::default()
@@ -11174,16 +11094,16 @@ mod tests {
             app.handle_viewport_close_request(ctx);
         });
         assert!(!app.force_quit);
-        assert!(app.hiding_to_tray);
+        assert!(app.child_exited_hidden);
         assert!(app.allow_close);
         assert!(!app.window_visible);
         let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(!x_cmds.contains(&egui::ViewportCommand::CancelClose));
         assert!(x_cmds.contains(&egui::ViewportCommand::Close));
 
-        // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close without hiding_to_tray when clean)
+        // 4. ^Q -> X in resident mode performs full quit (ConfirmQuit when dirty, QuitDaemon when clean)
         app.window_visible = true;
-        app.hiding_to_tray = false;
+        app.child_exited_hidden = false;
         app.allow_close = false;
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let _ = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::NONE)]);
@@ -11196,7 +11116,8 @@ mod tests {
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out_force = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::SHIFT)]);
         assert!(app.force_quit);
-        assert!(!app.hiding_to_tray);
+        assert!(app.child_exited_quit_daemon);
+        assert!(!app.child_exited_hidden);
         assert!(app.allow_close);
         let force_cmds = &out_force.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(force_cmds.contains(&egui::ViewportCommand::Close));
@@ -11279,16 +11200,17 @@ mod tests {
     fn test_tray_commands_toggle_new_buffer_and_force_quit() {
         let ctx = egui::Context::default();
         let mut app = make_test_app();
+        app.is_gui_child = true;
         app.set_resident_mode(true);
         app.window_visible = true;
         assert_eq!(app.buffers.len(), 1);
 
-        // 1. Tray Toggle hides visible window by closing OS window to return to headless standby
+        // 1. Tray Toggle hides visible window by exiting GUI child process
         let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_tray_command(ctx, TrayCommand::Toggle);
         });
         assert!(!app.window_visible);
-        assert!(app.hiding_to_tray);
+        assert!(app.child_exited_hidden);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(hide_cmds.contains(&egui::ViewportCommand::Close));
 
@@ -11297,7 +11219,7 @@ mod tests {
             app.handle_tray_command(ctx, TrayCommand::NewBuffer);
         });
         assert!(app.window_visible);
-        assert!(!app.hiding_to_tray);
+        assert!(!app.child_exited_hidden);
         assert_eq!(app.mode, AppMode::Editor);
         assert_eq!(app.buffers.len(), 2);
         assert_eq!(app.active_buf, 1);
@@ -11328,7 +11250,8 @@ mod tests {
             app.handle_tray_command(ctx, TrayCommand::ForceQuit);
         });
         assert!(app.force_quit);
-        assert!(!app.hiding_to_tray);
+        assert!(app.child_exited_quit_daemon);
+        assert!(!app.child_exited_hidden);
         assert!(app.allow_close);
         let quit_cmds = &out_quit.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(quit_cmds.contains(&egui::ViewportCommand::Close));
@@ -11410,7 +11333,7 @@ mod tests {
         let idle_cmds = &out_idle.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(!idle_cmds.iter().any(|c| matches!(c, egui::ViewportCommand::WindowLevel(_))));
 
-        // Hiding mid-pulse cancels remaining pulse, resets WindowLevel::Normal, and closes window
+        // Hiding mid-pulse cancels remaining pulse, resets WindowLevel::Normal, and closes child
         app.window_visible = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_ipc_command(ctx, IpcCommand::Show);
@@ -11418,10 +11341,10 @@ mod tests {
         assert!(app.raise_frames > 0);
         assert!(app.raise_level_active);
         let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
-            app.handle_ipc_command(ctx, IpcCommand::Toggle);
+            app.handle_ipc_command(ctx, IpcCommand::Hide);
         });
         assert!(!app.window_visible);
-        assert!(app.hiding_to_tray);
+        assert!(app.child_exited_hidden);
         assert_eq!(app.raise_frames, 0);
         assert!(!app.raise_level_active);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
@@ -11432,47 +11355,100 @@ mod tests {
     }
 
     #[test]
-    fn test_resident_session_on_exit_handoff_preserves_state() {
+    fn test_gui_child_session_file_and_parent_socket_notifications() {
         let ctx = egui::Context::default();
-        let mut app = make_test_app();
-        app.set_resident_mode(true);
-        app.new_empty_buffer();
-        app.cur_buf_mut().insert_text("second buffer line 1\nsecond line 2");
-        app.cur_buf_mut().cursor_line = 1;
-        app.cur_buf_mut().cursor_col = 6;
-        app.font_size = 20.0;
-        app.internal_clipboard = "copied text".to_string();
-        let return_slot = Arc::clone(&app.session_return_slot);
-
-        // Hide to tray -> on_exit stores full ResidentSession in return_slot
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.hide_window(ctx);
-        });
-        eframe::App::on_exit(&mut app, None);
-
-        let snapshot = return_slot
-            .lock()
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let parent_sock = std::env::temp_dir().join(format!("lz-parent-test-{uniq}.sock"));
+        let session_path = std::env::temp_dir().join(format!("lz-parent-test-{uniq}.session"));
+        let parent_listener = BoundIpcListener::bind(parent_sock.clone())
             .unwrap()
-            .take()
-            .expect("Expected ResidentSession to be returned when hiding to tray");
-        assert!(snapshot.has_any_dirty_buffer());
-        assert_eq!(snapshot.buffers.len(), 2);
-        assert_eq!(snapshot.active_buf, 1);
-        assert_eq!(snapshot.buffers[1].buffer.cursor_line, 1);
-        assert_eq!(snapshot.buffers[1].buffer.cursor_col, 6);
-        assert_eq!(snapshot.font_size, 20.0);
-        assert_eq!(snapshot.internal_clipboard, "copied text");
+            .spawn(|| {});
 
-        // Full quit -> on_exit does NOT store ResidentSession
-        let mut quit_app = make_test_app();
-        quit_app.set_resident_mode(true);
-        quit_app.cur_buf_mut().dirty = false;
-        let quit_slot = Arc::clone(&quit_app.session_return_slot);
+        let mut child1 = make_test_app();
+        child1.is_gui_child = true;
+        child1.session_resident = true;
+        child1.parent_sock = Some(parent_sock.clone());
+        child1.session_file = Some(session_path.clone());
+        child1.new_empty_buffer();
+        child1
+            .cur_buf_mut()
+            .insert_text("second buffer line 1\nsecond line 2");
+        child1.cur_buf_mut().set_cursor(1, 6);
+        child1.font_size = 20.0;
+        child1.internal_clipboard = "copied text".to_string();
+
+        // Hiding child1 writes session file and sends CHILD_HIDDEN to parent daemon
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            quit_app.finish_quit(ctx);
+            child1.handle_ipc_command(ctx, IpcCommand::Hide);
         });
-        eframe::App::on_exit(&mut quit_app, None);
-        assert!(quit_slot.lock().unwrap().is_none());
+        assert!(child1.child_exited_hidden);
+        assert!(session_path.exists());
+
+        let mut parent_msgs = Vec::new();
+        for _ in 0..30 {
+            while let Some(m) = parent_listener.try_recv() {
+                parent_msgs.push(m);
+            }
+            if !parent_msgs.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(parent_msgs, vec![IpcCommand::ChildHidden]);
+
+        // Next spawned GUI child2 restores full session (buffers, cursor, dirty state, font size)
+        let loaded = SessionSnapshot::load(&session_path).unwrap();
+        assert!(loaded.has_any_dirty_buffer());
+        let mut child2 = make_test_app();
+        child2.is_gui_child = true;
+        child2.session_resident = true;
+        child2.parent_sock = Some(parent_sock.clone());
+        child2.session_file = Some(session_path.clone());
+        child2.restore_from_session_snapshot(loaded);
+
+        assert_eq!(child2.buffers.len(), 2);
+        assert_eq!(child2.active_buf, 1);
+        assert_eq!(
+            child2.cur_buf().lines,
+            vec![
+                "second buffer line 1".to_string(),
+                "second line 2".to_string()
+            ]
+        );
+        assert_eq!((child2.cur_buf().cursor_line, child2.cur_buf().cursor_col), (1, 6));
+        assert!(child2.cur_buf().dirty);
+        assert_eq!(child2.font_size, 20.0);
+        assert_eq!(child2.internal_clipboard, "copied text");
+
+        // Full quit (`^Q X` after saving/cleaning) removes session file and sends QUIT_DAEMON
+        for slot in &mut child2.buffers {
+            slot.buffer.dirty = false;
+        }
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            child2.request_force_quit(ctx);
+        });
+        assert!(child2.child_exited_quit_daemon);
+        assert!(!session_path.exists());
+
+        let mut quit_msgs = Vec::new();
+        for _ in 0..30 {
+            while let Some(m) = parent_listener.try_recv() {
+                quit_msgs.push(m);
+            }
+            if !quit_msgs.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(quit_msgs, vec![IpcCommand::QuitDaemon]);
+        drop(parent_listener);
     }
 }
 

@@ -9,14 +9,21 @@ mod ipc;
 mod markdown;
 mod print;
 mod search;
+mod session;
 mod tray;
 
-use app::{LzEditorApp, ResidentSession};
+use app::{GuiChildOptions, LzEditorApp};
 use config::AppConfig;
 use eframe::egui;
 use ipc::{BoundIpcListener, CliArgs, IpcCommand};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use session::SessionSnapshot;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 use tray::{TrayCommand, TrayHandle};
 
 fn main() -> eframe::Result<()> {
@@ -31,6 +38,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Internal GUI child process spawned by the resident parent daemon
+    if cli.gui_child {
+        return run_gui_child_process(cli);
+    }
+
     // Single-instance check via Unix domain socket
     let socket_path = ipc::default_socket_path();
     let cwd = std::env::current_dir().ok();
@@ -39,192 +51,444 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // Bind socket before launching GUI so concurrent launches forward to this instance
-    let bound_ipc = BoundIpcListener::bind(socket_path).ok();
+    // Bind main socket before branching so concurrent launches forward to this instance
+    let bound_ipc = BoundIpcListener::bind(socket_path.clone()).ok();
+    let config = AppConfig::load();
 
-    // Optional X11 / XWayland fallback for Wayland compositors (e.g. Mutter) that block auto-raise
+    // Resident mode (`-z` / `--daemon` or persistent `resident_mode = true` in config):
+    // Keep this parent process 100% headless (never initialize eframe / winit / Wayland / GL)
+    // and spawn fresh `--gui-child` subprocesses on demand.
+    if cli.daemon || config.resident_mode {
+        run_resident_parent_daemon(cli, socket_path, bound_ipc);
+        return Ok(());
+    }
+
+    // Non-resident standalone single-window mode
+    run_gui_window(cli, config, bound_ipc, GuiChildOptions::default())
+}
+
+fn run_gui_child_process(cli: CliArgs) -> eframe::Result<()> {
+    let bound_child_ipc = cli
+        .child_sock
+        .as_ref()
+        .and_then(|sock| BoundIpcListener::bind(sock.clone()).ok());
+    let config = AppConfig::load();
+    let child_opts = GuiChildOptions {
+        is_gui_child: true,
+        parent_sock: cli.parent_sock.clone(),
+        session_file: cli.session_file.clone(),
+        open_new_buffer: cli.new_buffer,
+        confirm_quit: cli.confirm_quit,
+    };
+    run_gui_window(cli, config, bound_child_ipc, child_opts)
+}
+
+fn run_gui_window(
+    cli: CliArgs,
+    config: AppConfig,
+    bound_ipc: Option<BoundIpcListener>,
+    child_opts: GuiChildOptions,
+) -> eframe::Result<()> {
+    // Optional X11 / XWayland fallback for Wayland compositors
     if cli.x11 {
         std::env::set_var("WINIT_UNIX_BACKEND", "x11");
     }
 
-    let initial_config = AppConfig::load();
     let (font_defs, _loaded_font) = fonts::build_japanese_fonts();
+    let initial_size = config::measure_window_inner_size_for_fonts(
+        &font_defs,
+        config.base_font_size,
+        config.window_cols,
+        config.window_rows,
+    );
+    let initial_files = cli.files;
 
-    // `-z` / `--daemon` starts hidden in background; `--toggle` on cold start opens visible.
-    let mut wait_headless = cli.daemon && !cli.toggle;
-    let mut pending_files = cli.files;
-    let force_resident = cli.daemon;
-    let mut open_new_buffer_on_start = false;
-    let mut confirm_quit_on_start = false;
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("lz-editor")
+            .with_title("LZ Editor")
+            .with_icon(Arc::new(icon::build_app_icon()))
+            .with_inner_size([initial_size.x, initial_size.y])
+            .with_min_inner_size([400.0, 300.0])
+            .with_visible(true),
+        ..Default::default()
+    };
 
-    let shared_egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-    let ipc_ctx = Arc::clone(&shared_egui_ctx);
-    let mut ipc_handle = bound_ipc.map(|listener| {
-        listener.spawn(move || {
-            if let Ok(guard) = ipc_ctx.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
+    eframe::run_native(
+        "LZ Editor",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(LzEditorApp::new(
+                cc,
+                initial_files,
+                config,
+                font_defs,
+                bound_ipc,
+                child_opts,
+            )))
+        }),
+    )
+}
+
+struct ActiveGuiChild {
+    child: Child,
+    child_sock: PathBuf,
+}
+
+fn reap_child_if_exited(active: &mut Option<ActiveGuiChild>) {
+    let exited = match active {
+        Some(ref mut ac) => matches!(ac.child.try_wait(), Ok(Some(_))),
+        None => false,
+    };
+    if exited {
+        if let Some(ac) = active.take() {
+            let _ = fs::remove_file(&ac.child_sock);
+        }
+    }
+}
+
+/// Ask the running `--gui-child` process to persist its editor session and exit(0),
+/// waiting briefly for clean termination and falling back to kill if unresponsive.
+fn stop_gui_child_gracefully(active: &mut Option<ActiveGuiChild>) {
+    reap_child_if_exited(active);
+    let Some(mut ac) = active.take() else {
+        return;
+    };
+
+    let mut sent = false;
+    let connect_deadline = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < connect_deadline {
+        if matches!(ac.child.try_wait(), Ok(Some(_))) {
+            let _ = fs::remove_file(&ac.child_sock);
+            return;
+        }
+        if ipc::try_send_commands(&ac.child_sock, &[IpcCommand::Hide]).unwrap_or(false) {
+            sent = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    if sent {
+        let exit_deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < exit_deadline {
+            if matches!(ac.child.try_wait(), Ok(Some(_))) {
+                let _ = fs::remove_file(&ac.child_sock);
+                return;
             }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    let _ = ac.child.kill();
+    let _ = ac.child.wait();
+    let _ = fs::remove_file(&ac.child_sock);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_gui_child(
+    parent_sock: &Path,
+    session_file: &Path,
+    seq: &mut u64,
+    use_x11: bool,
+    queued_files: &mut Vec<PathBuf>,
+    open_new_buffer: bool,
+    confirm_quit: bool,
+) -> Option<ActiveGuiChild> {
+    let exe = std::env::current_exe().ok()?;
+    *seq = seq.wrapping_add(1);
+    let child_sock = ipc::child_socket_path_for(parent_sock, *seq);
+    let _ = fs::remove_file(&child_sock);
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--gui-child")
+        .arg("--parent-sock")
+        .arg(parent_sock)
+        .arg("--child-sock")
+        .arg(&child_sock)
+        .arg("--session-file")
+        .arg(session_file);
+
+    if use_x11 {
+        cmd.arg("--x11");
+    }
+    if open_new_buffer {
+        cmd.arg("--new-buffer");
+    }
+    if confirm_quit {
+        cmd.arg("--confirm-quit");
+    }
+    if !queued_files.is_empty() {
+        cmd.arg("--");
+        for file in queued_files.drain(..) {
+            cmd.arg(file);
+        }
+    }
+
+    let child = cmd.spawn().ok()?;
+    Some(ActiveGuiChild { child, child_sock })
+}
+
+fn resolve_cli_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    files
+        .into_iter()
+        .map(|f| {
+            if f.is_absolute() {
+                f
+            } else if let Some(ref base) = cwd {
+                base.join(f)
+            } else {
+                f
+            }
+        })
+        .collect()
+}
+
+fn run_resident_parent_daemon(
+    cli: CliArgs,
+    socket_path: PathBuf,
+    bound_ipc: Option<BoundIpcListener>,
+) {
+    let handed_off_session = cli.session_file.is_some();
+    let session_file = cli
+        .session_file
+        .clone()
+        .unwrap_or_else(|| session::session_path_for_socket(&socket_path));
+    if !handed_off_session {
+        // Fresh cold start: discard any stale session snapshot left by an old crash
+        let _ = fs::remove_file(&session_file);
+    }
+
+    let use_x11 = cli.x11;
+    let mut queued_files = resolve_cli_files(cli.files);
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+
+    let ipc_wake = wake_tx.clone();
+    let ipc_handle = bound_ipc.map(|listener| {
+        listener.spawn(move || {
+            let _ = ipc_wake.send(());
         })
     });
 
-    let mut tray_handle: Option<TrayHandle> = None;
-    let mut session: Option<ResidentSession> = None;
+    let mut tray_handle = TrayHandle::spawn(wake_tx).ok();
+    let mut active_child: Option<ActiveGuiChild> = None;
+    let mut spawn_seq: u64 = 0;
 
-    // Resident lifecycle loop:
-    // Headless standby (no OS window, only tray + IPC) <-> Fresh native GUI window.
-    // Destroying and recreating the native window on hide/show guarantees GNOME/Wayland
-    // always maps the window cleanly to the foreground on 2nd, 3rd, ... toggles.
-    loop {
-        if wait_headless {
-            if let Some(ref mut s) = session {
-                if ipc_handle.is_none() {
-                    ipc_handle = s.take_ipc_handle();
-                }
-                if tray_handle.is_none() {
-                    tray_handle = s.take_tray_handle();
-                }
-            }
-            if tray_handle.is_none() {
-                tray_handle = TrayHandle::spawn(Arc::clone(&shared_egui_ctx)).ok();
-            }
-
-            if tray_handle.is_some() || ipc_handle.is_some() {
-                let mut should_launch_gui = false;
-                while !should_launch_gui {
-                    if let Some(handle) = &tray_handle {
-                        while let Some(cmd) = handle.try_recv() {
-                            match cmd {
-                                TrayCommand::Toggle => {
-                                    should_launch_gui = true;
-                                }
-                                TrayCommand::NewBuffer => {
-                                    open_new_buffer_on_start = true;
-                                    should_launch_gui = true;
-                                }
-                                TrayCommand::ForceQuit => {
-                                    let has_dirty = session
-                                        .as_ref()
-                                        .map(|s| s.has_any_dirty_buffer())
-                                        .unwrap_or(false);
-                                    if has_dirty {
-                                        confirm_quit_on_start = true;
-                                        should_launch_gui = true;
-                                    } else {
-                                        if let Some(mut h) = tray_handle.take() {
-                                            h.shutdown();
-                                        }
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(handle) = &ipc_handle {
-                        while let Some(cmd) = handle.try_recv() {
-                            match cmd {
-                                IpcCommand::Open(path) => {
-                                    pending_files.push(path);
-                                }
-                                IpcCommand::Show | IpcCommand::Toggle => {
-                                    should_launch_gui = true;
-                                }
-                            }
-                        }
-                    }
-                    if !should_launch_gui {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
-        }
-
-        let cur_config = session
-            .as_ref()
-            .map(|s| s.config().clone())
-            .unwrap_or_else(|| initial_config.clone());
-        let initial_size = config::measure_window_inner_size_for_fonts(
-            &font_defs,
-            cur_config.base_font_size,
-            cur_config.window_cols,
-            cur_config.window_rows,
+    // Launch GUI child immediately unless `-z` / `--daemon` was requested without `--toggle`
+    let launch_initially = !cli.daemon || cli.toggle;
+    if launch_initially {
+        active_child = spawn_gui_child(
+            &socket_path,
+            &session_file,
+            &mut spawn_seq,
+            use_x11,
+            &mut queued_files,
+            false,
+            false,
         );
-
-        let native_options = eframe::NativeOptions {
-            run_and_return: true,
-            viewport: egui::ViewportBuilder::default()
-                .with_app_id("lz-editor")
-                .with_title("LZ Editor")
-                .with_icon(Arc::new(icon::build_app_icon()))
-                .with_inner_size([initial_size.x, initial_size.y])
-                .with_min_inner_size([400.0, 300.0])
-                .with_visible(true),
-            ..Default::default()
-        };
-
-        let return_slot: Arc<Mutex<Option<ResidentSession>>> = Arc::new(Mutex::new(None));
-        let return_slot_for_app = Arc::clone(&return_slot);
-        let shared_ctx_for_app = Arc::clone(&shared_egui_ctx);
-        let fonts_for_app = font_defs.clone();
-        let files_for_app = std::mem::take(&mut pending_files);
-        let session_for_app = session.take();
-        let ipc_for_app = ipc_handle.take();
-        let tray_for_app = tray_handle.take();
-        let new_buf_flag = std::mem::take(&mut open_new_buffer_on_start);
-        let quit_modal_flag = std::mem::take(&mut confirm_quit_on_start);
-
-        eframe::run_native(
-            "LZ Editor",
-            native_options,
-            Box::new(move |cc| {
-                if let Ok(mut guard) = shared_ctx_for_app.lock() {
-                    *guard = Some(cc.egui_ctx.clone());
-                }
-                let app = if let Some(prev) = session_for_app {
-                    LzEditorApp::from_resident_session(
-                        cc,
-                        prev,
-                        fonts_for_app,
-                        files_for_app,
-                        ipc_for_app,
-                        tray_for_app,
-                        shared_ctx_for_app,
-                        return_slot_for_app,
-                        new_buf_flag,
-                        quit_modal_flag,
-                    )
-                } else {
-                    LzEditorApp::new(
-                        cc,
-                        files_for_app,
-                        cur_config,
-                        fonts_for_app,
-                        ipc_for_app,
-                        tray_for_app,
-                        shared_ctx_for_app,
-                        return_slot_for_app,
-                        force_resident,
-                        new_buf_flag,
-                        quit_modal_flag,
-                    )
-                };
-                Ok(Box::new(app))
-            }),
-        )?;
-
-        if let Ok(mut guard) = shared_egui_ctx.lock() {
-            *guard = None;
-        }
-
-        if let Some(returned) = return_slot.lock().ok().and_then(|mut g| g.take()) {
-            session = Some(returned);
-            wait_headless = true;
-            continue;
-        }
-
-        break;
     }
 
-    Ok(())
+    let mut should_quit_daemon = false;
+
+    while !should_quit_daemon {
+        reap_child_if_exited(&mut active_child);
+
+        // 1. Process system tray actions
+        if let Some(ref tray) = tray_handle {
+            while let Some(tcmd) = tray.try_recv() {
+                reap_child_if_exited(&mut active_child);
+                match tcmd {
+                    TrayCommand::Toggle => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        } else {
+                            active_child = spawn_gui_child(
+                                &socket_path,
+                                &session_file,
+                                &mut spawn_seq,
+                                use_x11,
+                                &mut queued_files,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    TrayCommand::NewBuffer => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        }
+                        active_child = spawn_gui_child(
+                            &socket_path,
+                            &session_file,
+                            &mut spawn_seq,
+                            use_x11,
+                            &mut queued_files,
+                            true,
+                            false,
+                        );
+                    }
+                    TrayCommand::ForceQuit => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        }
+                        let has_dirty = SessionSnapshot::load(&session_file)
+                            .map(|s| s.has_any_dirty_buffer())
+                            .unwrap_or(false);
+                        if has_dirty {
+                            active_child = spawn_gui_child(
+                                &socket_path,
+                                &session_file,
+                                &mut spawn_seq,
+                                use_x11,
+                                &mut queued_files,
+                                false,
+                                true,
+                            );
+                        } else {
+                            should_quit_daemon = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if should_quit_daemon {
+            break;
+        }
+
+        // 2. Process Unix domain socket IPC commands (external CLI & child notifications)
+        if let Some(ref ipc) = ipc_handle {
+            let mut batch = Vec::new();
+            while let Some(icmd) = ipc.try_recv() {
+                batch.push(icmd);
+            }
+
+            let mut added_file_in_batch = false;
+            for icmd in batch {
+                reap_child_if_exited(&mut active_child);
+                match icmd {
+                    IpcCommand::Open(path) => {
+                        queued_files.push(path);
+                        added_file_in_batch = true;
+                    }
+                    IpcCommand::Show => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        }
+                        active_child = spawn_gui_child(
+                            &socket_path,
+                            &session_file,
+                            &mut spawn_seq,
+                            use_x11,
+                            &mut queued_files,
+                            false,
+                            false,
+                        );
+                        added_file_in_batch = false;
+                    }
+                    IpcCommand::Toggle => {
+                        if active_child.is_some() && !added_file_in_batch {
+                            stop_gui_child_gracefully(&mut active_child);
+                        } else {
+                            if active_child.is_some() {
+                                stop_gui_child_gracefully(&mut active_child);
+                            }
+                            active_child = spawn_gui_child(
+                                &socket_path,
+                                &session_file,
+                                &mut spawn_seq,
+                                use_x11,
+                                &mut queued_files,
+                                false,
+                                false,
+                            );
+                        }
+                        added_file_in_batch = false;
+                    }
+                    IpcCommand::NewBuffer => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        }
+                        active_child = spawn_gui_child(
+                            &socket_path,
+                            &session_file,
+                            &mut spawn_seq,
+                            use_x11,
+                            &mut queued_files,
+                            true,
+                            false,
+                        );
+                    }
+                    IpcCommand::Hide => {
+                        stop_gui_child_gracefully(&mut active_child);
+                    }
+                    IpcCommand::ChildHidden => {
+                        // Child already wrote session file and is calling exit(0); reap promptly
+                        if let Some(ref mut ac) = active_child {
+                            let deadline = Instant::now() + Duration::from_millis(300);
+                            while Instant::now() < deadline {
+                                if matches!(ac.child.try_wait(), Ok(Some(_))) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        reap_child_if_exited(&mut active_child);
+                    }
+                    IpcCommand::ForceQuit => {
+                        if active_child.is_some() {
+                            stop_gui_child_gracefully(&mut active_child);
+                        }
+                        let has_dirty = SessionSnapshot::load(&session_file)
+                            .map(|s| s.has_any_dirty_buffer())
+                            .unwrap_or(false);
+                        if has_dirty {
+                            active_child = spawn_gui_child(
+                                &socket_path,
+                                &session_file,
+                                &mut spawn_seq,
+                                use_x11,
+                                &mut queued_files,
+                                false,
+                                true,
+                            );
+                        } else {
+                            should_quit_daemon = true;
+                        }
+                    }
+                    IpcCommand::QuitDaemon => {
+                        should_quit_daemon = true;
+                    }
+                }
+            }
+        }
+
+        if should_quit_daemon {
+            break;
+        }
+
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+
+    // Full shutdown: ensure GUI child has exited, remove session & socket, and unregister tray SNI
+    if let Some(mut ac) = active_child.take() {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(ac.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(ac.child.try_wait(), Ok(None)) {
+            let _ = ac.child.kill();
+            let _ = ac.child.wait();
+        }
+        let _ = fs::remove_file(&ac.child_sock);
+    }
+    let _ = fs::remove_file(&session_file);
+    drop(ipc_handle);
+    if let Some(mut tray) = tray_handle.take() {
+        tray.shutdown();
+    }
 }

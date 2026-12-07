@@ -1,6 +1,4 @@
-use eframe::egui;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -26,17 +24,13 @@ mod linux_impl {
 
     struct LzTray {
         tx: Sender<TrayCommand>,
-        egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+        wake_tx: Sender<()>,
     }
 
     impl LzTray {
         fn send(&self, cmd: TrayCommand) {
             if self.tx.send(cmd).is_ok() {
-                if let Ok(guard) = self.egui_ctx.lock() {
-                    if let Some(ctx) = guard.as_ref() {
-                        ctx.request_repaint();
-                    }
-                }
+                let _ = self.wake_tx.send(());
             }
         }
     }
@@ -111,9 +105,9 @@ mod linux_impl {
     }
 
     impl TrayHandle {
-        pub fn spawn(egui_ctx: Arc<Mutex<Option<egui::Context>>>) -> Result<Self, String> {
+        pub fn spawn(wake_tx: Sender<()>) -> Result<Self, String> {
             let (tx, rx) = mpsc::channel();
-            let tray = LzTray { tx, egui_ctx };
+            let tray = LzTray { tx, wake_tx };
             let handle = tray.spawn().map_err(|e| format!("{e}"))?;
             Ok(Self { rx, handle })
         }
@@ -147,7 +141,7 @@ mod fallback_impl {
     }
 
     impl TrayHandle {
-        pub fn spawn(_egui_ctx: Arc<Mutex<Option<egui::Context>>>) -> Result<Self, String> {
+        pub fn spawn(_wake_tx: Sender<()>) -> Result<Self, String> {
             let (_tx, rx) = mpsc::channel();
             Ok(Self { _rx: rx })
         }
