@@ -52,6 +52,7 @@ impl IpcCommand {
 pub struct CliArgs {
     pub daemon: bool,
     pub toggle: bool,
+    pub x11: bool,
     pub show_help: bool,
     pub show_version: bool,
     pub files: Vec<PathBuf>,
@@ -76,6 +77,7 @@ impl CliArgs {
                 "--" => positional_only = true,
                 "-z" | "--daemon" => parsed.daemon = true,
                 "--toggle" => parsed.toggle = true,
+                "--x11" => parsed.x11 = true,
                 "-h" | "--help" => parsed.show_help = true,
                 "-V" | "--version" => parsed.show_version = true,
                 other => {
@@ -119,6 +121,7 @@ pub fn cli_help_text() -> String {
          Options:\n\
          \x20 -z, --daemon   Start hidden in background TSR resident mode\n\
          \x20 --toggle       Toggle window visibility if running, or launch normally\n\
+         \x20 --x11          Force X11 / XWayland backend (sets WINIT_UNIX_BACKEND=x11)\n\
          \x20 -h, --help     Show this help message and exit\n\
          \x20 -V, --version  Show version information and exit\n",
         env!("CARGO_PKG_VERSION")
@@ -325,6 +328,7 @@ mod tests {
         );
 
         let plain = CliArgs::parse(["file.rs"]);
+        assert!(!plain.x11);
         assert_eq!(
             plain.to_ipc_commands(Some(Path::new("/work"))),
             vec![
@@ -332,6 +336,11 @@ mod tests {
                 IpcCommand::Show
             ]
         );
+
+        let x11_args = CliArgs::parse(["--x11", "-z", "notes.md"]);
+        assert!(x11_args.x11);
+        assert!(x11_args.daemon);
+        assert_eq!(x11_args.files, vec![PathBuf::from("notes.md")]);
     }
 
     #[test]

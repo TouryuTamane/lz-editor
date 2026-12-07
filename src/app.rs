@@ -427,10 +427,14 @@ pub struct LzEditorApp {
     window_visible: bool,
     force_quit: bool,
     initial_hide_pending: bool,
+    raise_frames: u8,
+    raise_level_active: bool,
     tray_handle: Option<TrayHandle>,
     tray_enabled: bool,
     tray_spawn_failed: bool,
 }
+
+const RAISE_PULSE_FRAMES: u8 = 3;
 
 impl LzEditorApp {
     pub fn new(
@@ -542,6 +546,8 @@ impl LzEditorApp {
             window_visible: !start_hidden,
             force_quit: false,
             initial_hide_pending: start_hidden,
+            raise_frames: 0,
+            raise_level_active: false,
             tray_handle: None,
             tray_enabled: true,
             tray_spawn_failed: false,
@@ -1245,17 +1251,42 @@ impl LzEditorApp {
         self.show_settings = false;
         self.prefix = PrefixKey::None;
         self.window_visible = false;
+        self.raise_frames = 0;
+        if self.raise_level_active {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            self.raise_level_active = false;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
     }
 
+    fn step_raise_pulse(&mut self, ctx: &egui::Context) {
+        if self.raise_frames > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.raise_frames -= 1;
+            ctx.request_repaint();
+        } else if self.raise_level_active {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            self.raise_level_active = false;
+        }
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.initial_hide_pending = false;
         self.window_visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.raise_frames = RAISE_PULSE_FRAMES;
+        self.raise_level_active = true;
+        self.step_raise_pulse(ctx);
     }
 
     fn handle_ipc_command(&mut self, ctx: &egui::Context, cmd: IpcCommand) {
@@ -8488,6 +8519,7 @@ impl LzEditorApp {
             self.hide_window(ctx);
         }
         self.sync_tray_icon(ctx);
+        self.step_raise_pulse(ctx);
         self.poll_ipc(ctx);
         self.poll_tray(ctx);
         self.poll_dialog(ctx);
@@ -8528,7 +8560,9 @@ impl LzEditorApp {
         self.sync_window_theme(ctx);
         self.sync_window_title(ctx);
 
-        if self.pending_dialog.is_some() {
+        if self.raise_frames > 0 || self.raise_level_active {
+            ctx.request_repaint();
+        } else if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if !self.window_visible && (self.ipc_handle.is_some() || self.tray_handle.is_some())
         {
@@ -8594,6 +8628,8 @@ mod tests {
             window_visible: true,
             force_quit: false,
             initial_hide_pending: false,
+            raise_frames: 0,
+            raise_level_active: false,
             tray_handle: None,
             tray_enabled: false,
             tray_spawn_failed: false,
@@ -11071,6 +11107,103 @@ mod tests {
         assert!(app.allow_close);
         let quit_cmds = &out_quit.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(quit_cmds.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn test_show_window_raise_pulse_and_reset_to_normal() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let mut app = make_test_app();
+        app.set_resident_mode(true);
+        app.window_visible = false;
+
+        let expected_pulse = [
+            egui::ViewportCommand::Visible(true),
+            egui::ViewportCommand::Minimized(false),
+            egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+            egui::ViewportCommand::Focus,
+        ];
+
+        // Frame 1 (triggered by IPC Toggle from hidden -> visible)
+        let out1 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_ipc_command(ctx, IpcCommand::Toggle);
+        });
+        assert!(app.window_visible);
+        assert_eq!(app.raise_frames, RAISE_PULSE_FRAMES - 1);
+        assert!(app.raise_level_active);
+        let cmds1 = &out1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds1.windows(expected_pulse.len()).any(|w| w == expected_pulse));
+
+        // Frames 2..=RAISE_PULSE_FRAMES continue pulsing AlwaysOnTop + Focus
+        for remaining in (0..RAISE_PULSE_FRAMES - 1).rev() {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ctx| app.run_frame(ctx),
+            );
+            assert_eq!(app.raise_frames, remaining);
+            assert!(app.raise_level_active);
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(cmds.windows(expected_pulse.len()).any(|w| w == expected_pulse));
+            assert!(!cmds.contains(&egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal
+            )));
+        }
+
+        // Next frame (raise_frames == 0) sends WindowLevel::Normal once
+        let out_reset = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| app.run_frame(ctx),
+        );
+        assert_eq!(app.raise_frames, 0);
+        assert!(!app.raise_level_active);
+        let reset_cmds = &out_reset.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert_eq!(
+            reset_cmds
+                .iter()
+                .filter(|c| **c == egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal))
+                .count(),
+            1
+        );
+        assert!(!reset_cmds.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop
+        )));
+
+        // Subsequent frame sends no WindowLevel commands
+        let out_idle = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| app.run_frame(ctx),
+        );
+        let idle_cmds = &out_idle.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!idle_cmds.iter().any(|c| matches!(c, egui::ViewportCommand::WindowLevel(_))));
+
+        // Hiding mid-pulse cancels remaining pulse and resets WindowLevel::Normal
+        app.window_visible = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_ipc_command(ctx, IpcCommand::Show);
+        });
+        assert!(app.raise_frames > 0);
+        assert!(app.raise_level_active);
+        let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_ipc_command(ctx, IpcCommand::Toggle);
+        });
+        assert!(!app.window_visible);
+        assert_eq!(app.raise_frames, 0);
+        assert!(!app.raise_level_active);
+        let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(hide_cmds.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal
+        )));
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
     }
 }
 

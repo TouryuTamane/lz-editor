@@ -40,6 +40,11 @@ fn main() -> eframe::Result<()> {
     // Bind socket before launching GUI so concurrent launches forward to this instance
     let bound_ipc = BoundIpcListener::bind(socket_path).ok();
 
+    // Optional X11 / XWayland fallback for Wayland compositors (e.g. Mutter) that block auto-raise
+    if cli.x11 {
+        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+
     let config = AppConfig::load();
     let (font_defs, _loaded_font) = fonts::build_japanese_fonts();
     let initial_size = config::measure_window_inner_size_for_fonts(
