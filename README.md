@@ -213,11 +213,35 @@ cp target/release/lz ./lz
 ./lz examples/welcome_ja.txt
 ```
 
+### Desktop Environment Notes (System Tray & Japanese IME) / デスクトップ環境別の注意点（システムトレイ＆日本語入力）
+
+#### 日本語
+
+常駐モード（`lz -z` / `--daemon`）のシステムトレイアイコン（StatusNotifierItem）および日本語入力（Fcitx5）の動作は、お使いのデスクトップ環境によって以下の違いがあります。
+
+- **KDE Plasma（Wayland / X11）**  
+  StatusNotifierItem（システムトレイ）および Fcitx5 の Kimpanel（KDE 通知連携）の双方を標準でネイティブサポートしているため、追加の拡張機能なしでそのまま動作します。
+- **Ubuntu（標準 GNOME）**  
+  AppIndicator 拡張機能が初期状態で有効化されているため、`lz -z` のシステムトレイアイコンがそのまま表示されます。
+- **素の GNOME（Debian / Fedora / Arch 等）**  
+  初期状態ではトレイアイコン表示用の拡張機能が入っていないため、トレイアイコンを表示するには **`AppIndicator and KStatusNotifierItem Support`** 拡張機能の導入・有効化が必要です（拡張機能がない環境でも `lz --toggle` コマンドによる呼び出し・切替は利用可能です）。また、IBus ではなく Fcitx5 を使う場合は **`Input Method Panel`**（kimpanel）拡張機能を入れると変換候補がカーソル位置に追従します。
+
+#### English
+
+Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotifierItem) and Japanese IME (Fcitx5) varies slightly by desktop environment:
+
+- **KDE Plasma (Wayland / X11)**  
+  Natively supports both StatusNotifierItem (system tray) and Fcitx5 Kimpanel out of the box—works immediately without any additional extensions.
+- **Ubuntu (Default GNOME)**  
+  Ships with the AppIndicator extension enabled by default, so the `lz -z` system tray icon appears immediately.
+- **Vanilla GNOME (Debian / Fedora / Arch, etc.)**  
+  Does not include a system tray extension by default. Install and enable the **`AppIndicator and KStatusNotifierItem Support`** GNOME Shell extension to display the tray icon (even without the extension, `lz --toggle` still works from shortcuts or terminals). If you use Fcitx5 instead of IBus, installing the **`Input Method Panel`** (kimpanel) extension enables cursor-tracking candidate popups.
+
 ---
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.5.0）
+### Completed / 実装済み（〜 v0.5.2）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -227,6 +251,8 @@ cp target/release/lz ./lz
 - [x] **v0.4.1**: I-beam text cursor in editor body (with modal suppression), mouse drag & `Shift+Click` range selection, and display-column rectangular (box) selection (`Alt+Drag` / `Ctrl+Alt+Drag` / `Alt+Shift+Arrow`) with single-Undo bulk copy (`Ctrl+C`), cut (`Ctrl+X`), and delete (`Delete`/`BackSpace`)
 - [x] **v0.4.2**: Two-stroke `^Q` prefix commands (`^Q-` status bar indicator, `^Q Q` quit, `^Q X` full quit, `^Q C` close current buffer tab with unsaved confirmation and empty-buffer reset)
 - [x] **v0.5.0**: Lightweight HTML print (`^Q P` with Source Code & Markdown formatted modes via `xdg-open` + `window.print()`), Unix domain socket single-instance IPC, TSR resident mode (`config.toml` & Settings checkbox, `[常駐]` title, `^Q Q` / `×` hide-to-background, `^Q X` full quit), and CLI switches (`-z`/`--daemon`, `--toggle`)
+- [x] **v0.5.1**: Wayland/GNOME TSR resident-mode startup hide and close-guard improvements
+- [x] **v0.5.2**: Pure-Rust `ksni` Linux system tray icon & menu (`Toggle` / `New Buffer` / `Exit`), headless parent daemon + `--gui-child` subprocess separation with atomic session handoff for reliable foreground re-mapping on Wayland/GNOME, and immediate D-Bus tray cleanup on full exit
 
 ### Planned / 今後の予定
 
