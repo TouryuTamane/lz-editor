@@ -425,8 +425,10 @@ pub struct LzEditorApp {
     // Single-instance IPC & TSR resident mode state
     ipc_handle: Option<IpcHandle>,
     shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
     session_resident: bool,
     window_visible: bool,
+    hiding_to_tray: bool,
     force_quit: bool,
     initial_hide_pending: bool,
     raise_frames: u8,
@@ -434,6 +436,44 @@ pub struct LzEditorApp {
     tray_handle: Option<TrayHandle>,
     tray_enabled: bool,
     tray_spawn_failed: bool,
+}
+
+/// Complete in-process editor state preserved across OS window destroy/recreate cycles
+/// in TSR resident mode so every toggle creates a fresh native window that Wayland/GNOME
+/// maps directly to the foreground.
+pub struct ResidentSession {
+    mode: AppMode,
+    buffers: Vec<BufferSlot>,
+    active_buf: usize,
+    filer: FilerState,
+    status_message: String,
+    internal_clipboard: String,
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    font_size: f32,
+    line_height: f32,
+    search: SearchState,
+    session_resident: bool,
+    ipc_handle: Option<IpcHandle>,
+    tray_handle: Option<TrayHandle>,
+}
+
+impl ResidentSession {
+    pub fn has_any_dirty_buffer(&self) -> bool {
+        self.buffers.iter().any(|slot| slot.buffer.dirty)
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn take_ipc_handle(&mut self) -> Option<IpcHandle> {
+        self.ipc_handle.take()
+    }
+
+    pub fn take_tray_handle(&mut self) -> Option<TrayHandle> {
+        self.tray_handle.take()
+    }
 }
 
 const RAISE_PULSE_FRAMES: u8 = 3;
@@ -448,9 +488,10 @@ impl LzEditorApp {
         ipc_handle: Option<IpcHandle>,
         tray_handle: Option<TrayHandle>,
         shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+        session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
         force_resident: bool,
-        start_hidden: bool,
         open_new_buffer_on_start: bool,
+        confirm_quit_on_start: bool,
     ) -> Self {
         config.sanitize();
         cc.egui_ctx.set_fonts(font_defs);
@@ -551,10 +592,12 @@ impl LzEditorApp {
             search: SearchState::new(),
             ipc_handle,
             shared_egui_ctx,
+            session_return_slot,
             session_resident: force_resident,
-            window_visible: !start_hidden,
+            window_visible: true,
+            hiding_to_tray: false,
             force_quit: false,
-            initial_hide_pending: start_hidden,
+            initial_hide_pending: false,
             raise_frames: 0,
             raise_level_active: false,
             tray_handle,
@@ -562,7 +605,135 @@ impl LzEditorApp {
             tray_spawn_failed: false,
         };
         app.sync_tray_icon(&cc.egui_ctx);
+        if confirm_quit_on_start {
+            app.request_force_quit(&cc.egui_ctx);
+        }
         app
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_resident_session(
+        cc: &eframe::CreationContext<'_>,
+        mut session: ResidentSession,
+        font_defs: egui::FontDefinitions,
+        pending_files: Vec<PathBuf>,
+        ipc_handle: Option<IpcHandle>,
+        tray_handle: Option<TrayHandle>,
+        shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+        session_return_slot: Arc<Mutex<Option<ResidentSession>>>,
+        open_new_buffer_on_start: bool,
+        confirm_quit_on_start: bool,
+    ) -> Self {
+        session.config.sanitize();
+        cc.egui_ctx.set_fonts(font_defs);
+        Self::configure_visuals(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+        });
+
+        if let Ok(mut guard) = shared_egui_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
+
+        if session.buffers.is_empty() {
+            session.buffers.push(BufferSlot::new(TextBuffer::new()));
+            session.active_buf = 0;
+        } else if session.active_buf >= session.buffers.len() {
+            session.active_buf = session.buffers.len() - 1;
+        }
+
+        let cols_str = session.config.window_cols.to_string();
+        let rows_str = session.config.window_rows.to_string();
+        let initial_rows = session.config.window_rows as usize;
+        let initial_cols = session.config.window_cols as usize;
+        let window_theme = detect_system_window_theme();
+        let ipc_handle = ipc_handle.or(session.ipc_handle);
+        let tray_handle = tray_handle.or(session.tray_handle);
+
+        let mut app = Self {
+            mode: session.mode,
+            buffers: session.buffers,
+            active_buf: session.active_buf,
+            filer: session.filer,
+            prefix: PrefixKey::None,
+            status_message: session.status_message,
+            ime_preedit: String::new(),
+            ime_active: false,
+            last_window_title: String::new(),
+            window_theme,
+            window_theme_applied: false,
+            internal_clipboard: session.internal_clipboard,
+            config: session.config,
+            config_path: session.config_path,
+            font_size: session.font_size,
+            line_height: session.line_height,
+            need_scroll_to_cursor: true,
+            last_visible_lines: initial_rows,
+            last_wrap_cols: initial_cols,
+            last_filer_visible_rows: 20,
+            mouse_selecting: false,
+            open_menu: None,
+            menu_selected_idx: 0,
+            show_help: false,
+            show_about: false,
+            show_settings: false,
+            settings_cols_input: cols_str,
+            settings_rows_input: rows_str,
+            settings_feedback: String::new(),
+            pending_dialog: None,
+            pending_save_buf_idx: None,
+            pending_save_action: None,
+            allow_close: false,
+            inline_prompt: None,
+            filer_modal: None,
+            search: session.search,
+            ipc_handle,
+            shared_egui_ctx,
+            session_return_slot,
+            session_resident: session.session_resident,
+            window_visible: true,
+            hiding_to_tray: false,
+            force_quit: false,
+            initial_hide_pending: false,
+            raise_frames: 0,
+            raise_level_active: false,
+            tray_handle,
+            tray_enabled: true,
+            tray_spawn_failed: false,
+        };
+
+        for path in pending_files {
+            app.open_file_in_buffer(path);
+            app.mode = AppMode::Editor;
+        }
+        if open_new_buffer_on_start {
+            app.new_empty_buffer();
+            app.mode = AppMode::Editor;
+        }
+        app.sync_tray_icon(&cc.egui_ctx);
+        if confirm_quit_on_start {
+            app.request_force_quit(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn take_resident_session(&mut self) -> ResidentSession {
+        ResidentSession {
+            mode: self.mode,
+            buffers: std::mem::take(&mut self.buffers),
+            active_buf: self.active_buf,
+            filer: std::mem::replace(&mut self.filer, FilerState::new(PathBuf::from("."))),
+            status_message: std::mem::take(&mut self.status_message),
+            internal_clipboard: std::mem::take(&mut self.internal_clipboard),
+            config: self.config.clone(),
+            config_path: self.config_path.take(),
+            font_size: self.font_size,
+            line_height: self.line_height,
+            search: std::mem::replace(&mut self.search, SearchState::new()),
+            session_resident: self.session_resident,
+            ipc_handle: self.ipc_handle.take(),
+            tray_handle: self.tray_handle.take(),
+        }
     }
 
     fn configure_visuals(ctx: &egui::Context) {
@@ -1260,6 +1431,8 @@ impl LzEditorApp {
         self.show_settings = false;
         self.prefix = PrefixKey::None;
         self.window_visible = false;
+        self.hiding_to_tray = true;
+        self.allow_close = true;
         self.raise_frames = 0;
         if self.raise_level_active {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -1267,12 +1440,11 @@ impl LzEditorApp {
             ));
             self.raise_level_active = false;
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        // On Wayland, winit's `Window::set_visible(false)` is a no-op; request minimize so the
-        // window actually disappears from the desktop while keeping X11/XWayland pure `Visible(false)`.
-        if is_wayland_backend() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
+        // Destroy the native OS window and return to the headless tray/IPC standby loop in main.rs.
+        // On the next show/toggle, a fresh native window is created so GNOME/Wayland always maps it
+        // cleanly to the foreground.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
     }
 
@@ -1296,6 +1468,8 @@ impl LzEditorApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.initial_hide_pending = false;
+        self.hiding_to_tray = false;
+        self.allow_close = false;
         self.window_visible = true;
         self.raise_frames = RAISE_PULSE_FRAMES;
         self.raise_level_active = true;
@@ -1340,6 +1514,7 @@ impl LzEditorApp {
     }
 
     fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.hiding_to_tray = false;
         self.force_quit = true;
         self.allow_close = true;
         self.shutdown_tray();
@@ -1348,7 +1523,7 @@ impl LzEditorApp {
     }
 
     fn sync_tray_icon(&mut self, ctx: &egui::Context) {
-        if !self.tray_enabled || self.force_quit || self.allow_close {
+        if !self.tray_enabled || self.force_quit || self.allow_close || self.hiding_to_tray {
             return;
         }
         if self.is_resident_mode() {
@@ -1408,9 +1583,13 @@ impl LzEditorApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        // In TSR resident mode, always cancel close and hide unless explicit force_quit is set.
+        if self.hiding_to_tray {
+            // Returning to headless tray standby: keep tray & IPC handles intact for on_exit().
+            return;
+        }
+        // In TSR resident mode, close the OS window and return to headless tray standby
+        // unless explicit force_quit is set.
         if self.is_resident_mode() && !self.force_quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
             return;
         }
@@ -8536,25 +8715,6 @@ fn detect_system_window_theme() -> egui::SystemTheme {
     egui::SystemTheme::Dark
 }
 
-fn is_wayland_backend() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let forced_x11 = std::env::var("WINIT_UNIX_BACKEND")
-            .map(|v| v.eq_ignore_ascii_case("x11"))
-            .unwrap_or(false);
-        if forced_x11 {
-            return false;
-        }
-        std::env::var_os("WAYLAND_DISPLAY")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
 impl LzEditorApp {
     /// One full UI frame (shared by `eframe::App::update` and headless input-simulation tests).
     fn run_frame(&mut self, ctx: &egui::Context) {
@@ -8620,7 +8780,17 @@ impl eframe::App for LzEditorApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown_tray();
+        if let Ok(mut guard) = self.shared_egui_ctx.lock() {
+            *guard = None;
+        }
+        if self.hiding_to_tray && !self.force_quit {
+            let snapshot = self.take_resident_session();
+            if let Ok(mut slot) = self.session_return_slot.lock() {
+                *slot = Some(snapshot);
+            }
+        } else {
+            self.shutdown_tray();
+        }
     }
 }
 
@@ -8672,8 +8842,10 @@ mod tests {
             mouse_selecting: false,
             ipc_handle: None,
             shared_egui_ctx: Arc::new(Mutex::new(None)),
+            session_return_slot: Arc::new(Mutex::new(None)),
             session_resident: false,
             window_visible: true,
+            hiding_to_tray: false,
             force_quit: false,
             initial_hide_pending: false,
             raise_frames: 0,
@@ -10941,7 +11113,7 @@ mod tests {
             })
         };
 
-        // 0. Daemon startup (-z / --daemon) enforces hide on first update frame
+        // 0. Daemon startup (-z / --daemon) enforces hide on first update frame if initial_hide_pending
         let mut daemon_app = make_test_app();
         daemon_app.session_resident = true;
         daemon_app.window_visible = false;
@@ -10955,49 +11127,39 @@ mod tests {
         );
         assert!(!daemon_app.initial_hide_pending);
         assert!(!daemon_app.window_visible);
+        assert!(daemon_app.hiding_to_tray);
         let init_cmds = &out_init.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(init_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert_eq!(
-            init_cmds.contains(&egui::ViewportCommand::Minimized(true)),
-            is_wayland_backend()
-        );
-        assert!(
-            out_init.viewport_output[&egui::ViewportId::ROOT].repaint_delay
-                <= std::time::Duration::from_millis(200)
-        );
+        assert!(init_cmds.contains(&egui::ViewportCommand::Close));
 
         let mut app = make_test_app();
         app.set_resident_mode(true);
         assert!(app.is_resident_mode());
         assert!(app.compute_window_title().contains("[常駐]"));
 
-        // 1. In resident mode, ^Q -> Q hides window instead of exiting (even with dirty buffer)
+        // 1. In resident mode, ^Q -> Q destroys OS window to return to headless standby (even with dirty buffer)
         assert!(app.cur_buf().dirty);
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::NONE)]);
         assert!(!app.force_quit);
-        assert!(!app.allow_close);
+        assert!(app.hiding_to_tray);
+        assert!(app.allow_close);
         assert!(!app.window_visible);
         assert!(app.filer_modal.is_none());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert_eq!(
-            cmds.contains(&egui::ViewportCommand::Minimized(true)),
-            is_wayland_backend()
-        );
-        assert!(!cmds.contains(&egui::ViewportCommand::Close));
+        assert!(cmds.contains(&egui::ViewportCommand::Close));
 
         // 2. IPC Toggle restores window visibility with Minimized(false) + Focus
         let out_show = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_ipc_command(ctx, IpcCommand::Toggle);
         });
         assert!(app.window_visible);
+        assert!(!app.hiding_to_tray);
         let show_cmds = &out_show.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(show_cmds.contains(&egui::ViewportCommand::Visible(true)));
         assert!(show_cmds.contains(&egui::ViewportCommand::Minimized(false)));
         assert!(show_cmds.contains(&egui::ViewportCommand::Focus));
 
-        // 3. OS close button (X) cancels close and hides window in resident mode when !force_quit
+        // 3. OS close button (X) hides to headless standby without CancelClose in resident mode when !force_quit
         let mut close_raw = egui::RawInput {
             screen_rect: screen,
             ..Default::default()
@@ -11012,18 +11174,17 @@ mod tests {
             app.handle_viewport_close_request(ctx);
         });
         assert!(!app.force_quit);
-        assert!(!app.allow_close);
+        assert!(app.hiding_to_tray);
+        assert!(app.allow_close);
         assert!(!app.window_visible);
         let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(x_cmds.contains(&egui::ViewportCommand::CancelClose));
-        assert!(x_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert_eq!(
-            x_cmds.contains(&egui::ViewportCommand::Minimized(true)),
-            is_wayland_backend()
-        );
+        assert!(!x_cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(x_cmds.contains(&egui::ViewportCommand::Close));
 
-        // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close when clean)
+        // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close without hiding_to_tray when clean)
         app.window_visible = true;
+        app.hiding_to_tray = false;
+        app.allow_close = false;
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let _ = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::NONE)]);
         assert!(!app.force_quit);
@@ -11035,6 +11196,7 @@ mod tests {
         let _ = send(&mut app, vec![key_ev(Key::Q, egui::Modifiers::CTRL)]);
         let out_force = send(&mut app, vec![key_ev(Key::X, egui::Modifiers::SHIFT)]);
         assert!(app.force_quit);
+        assert!(!app.hiding_to_tray);
         assert!(app.allow_close);
         let force_cmds = &out_force.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(force_cmds.contains(&egui::ViewportCommand::Close));
@@ -11121,23 +11283,21 @@ mod tests {
         app.window_visible = true;
         assert_eq!(app.buffers.len(), 1);
 
-        // 1. Tray Toggle hides visible window
+        // 1. Tray Toggle hides visible window by closing OS window to return to headless standby
         let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_tray_command(ctx, TrayCommand::Toggle);
         });
         assert!(!app.window_visible);
+        assert!(app.hiding_to_tray);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert_eq!(
-            hide_cmds.contains(&egui::ViewportCommand::Minimized(true)),
-            is_wayland_backend()
-        );
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Close));
 
         // 2. Tray NewBuffer opens a fresh buffer and brings window back to front
         let out_new = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_tray_command(ctx, TrayCommand::NewBuffer);
         });
         assert!(app.window_visible);
+        assert!(!app.hiding_to_tray);
         assert_eq!(app.mode, AppMode::Editor);
         assert_eq!(app.buffers.len(), 2);
         assert_eq!(app.active_buf, 1);
@@ -11168,6 +11328,7 @@ mod tests {
             app.handle_tray_command(ctx, TrayCommand::ForceQuit);
         });
         assert!(app.force_quit);
+        assert!(!app.hiding_to_tray);
         assert!(app.allow_close);
         let quit_cmds = &out_quit.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(quit_cmds.contains(&egui::ViewportCommand::Close));
@@ -11249,7 +11410,7 @@ mod tests {
         let idle_cmds = &out_idle.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(!idle_cmds.iter().any(|c| matches!(c, egui::ViewportCommand::WindowLevel(_))));
 
-        // Hiding mid-pulse cancels remaining pulse and resets WindowLevel::Normal
+        // Hiding mid-pulse cancels remaining pulse, resets WindowLevel::Normal, and closes window
         app.window_visible = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             app.handle_ipc_command(ctx, IpcCommand::Show);
@@ -11260,17 +11421,58 @@ mod tests {
             app.handle_ipc_command(ctx, IpcCommand::Toggle);
         });
         assert!(!app.window_visible);
+        assert!(app.hiding_to_tray);
         assert_eq!(app.raise_frames, 0);
         assert!(!app.raise_level_active);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(hide_cmds.contains(&egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::Normal
         )));
-        assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert_eq!(
-            hide_cmds.contains(&egui::ViewportCommand::Minimized(true)),
-            is_wayland_backend()
-        );
+        assert!(hide_cmds.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn test_resident_session_on_exit_handoff_preserves_state() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        app.set_resident_mode(true);
+        app.new_empty_buffer();
+        app.cur_buf_mut().insert_text("second buffer line 1\nsecond line 2");
+        app.cur_buf_mut().cursor_line = 1;
+        app.cur_buf_mut().cursor_col = 6;
+        app.font_size = 20.0;
+        app.internal_clipboard = "copied text".to_string();
+        let return_slot = Arc::clone(&app.session_return_slot);
+
+        // Hide to tray -> on_exit stores full ResidentSession in return_slot
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.hide_window(ctx);
+        });
+        eframe::App::on_exit(&mut app, None);
+
+        let snapshot = return_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Expected ResidentSession to be returned when hiding to tray");
+        assert!(snapshot.has_any_dirty_buffer());
+        assert_eq!(snapshot.buffers.len(), 2);
+        assert_eq!(snapshot.active_buf, 1);
+        assert_eq!(snapshot.buffers[1].buffer.cursor_line, 1);
+        assert_eq!(snapshot.buffers[1].buffer.cursor_col, 6);
+        assert_eq!(snapshot.font_size, 20.0);
+        assert_eq!(snapshot.internal_clipboard, "copied text");
+
+        // Full quit -> on_exit does NOT store ResidentSession
+        let mut quit_app = make_test_app();
+        quit_app.set_resident_mode(true);
+        quit_app.cur_buf_mut().dirty = false;
+        let quit_slot = Arc::clone(&quit_app.session_return_slot);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            quit_app.finish_quit(ctx);
+        });
+        eframe::App::on_exit(&mut quit_app, None);
+        assert!(quit_slot.lock().unwrap().is_none());
     }
 }
 
