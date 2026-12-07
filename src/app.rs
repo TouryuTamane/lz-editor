@@ -1259,7 +1259,6 @@ impl LzEditorApp {
             self.raise_level_active = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
     }
 
@@ -1320,8 +1319,22 @@ impl LzEditorApp {
         }
     }
 
+    fn shutdown_tray(&mut self) {
+        if let Some(mut handle) = self.tray_handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.allow_close = true;
+        self.shutdown_tray();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
     fn sync_tray_icon(&mut self, ctx: &egui::Context) {
-        if !self.tray_enabled {
+        if !self.tray_enabled || self.force_quit || self.allow_close {
             return;
         }
         if self.is_resident_mode() {
@@ -1339,7 +1352,7 @@ impl LzEditorApp {
                 }
             }
         } else if self.tray_handle.is_some() {
-            self.tray_handle = None;
+            self.shutdown_tray();
             self.tray_spawn_failed = false;
         }
     }
@@ -1386,9 +1399,11 @@ impl LzEditorApp {
             return;
         }
         if self.force_quit || self.allow_close {
+            self.shutdown_tray();
             return;
         }
         if !self.has_any_dirty_buffer() {
+            self.shutdown_tray();
             return;
         }
         // Hold window closure and present PC-98 confirmation dialog listing unsaved buffers.
@@ -1556,9 +1571,7 @@ impl LzEditorApp {
 
         self.pending_save_buf_idx = None;
         self.pending_save_action = None;
-        self.force_quit = true;
-        self.allow_close = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.finish_quit(ctx);
     }
 
     fn force_close_buffer(&mut self, idx: usize) {
@@ -1599,9 +1612,7 @@ impl LzEditorApp {
         if self.has_any_dirty_buffer() {
             self.filer_modal = Some(FilerModal::ConfirmQuit);
         } else {
-            self.force_quit = true;
-            self.allow_close = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.finish_quit(ctx);
         }
     }
 
@@ -8073,9 +8084,7 @@ impl LzEditorApp {
                     self.continue_save_and_quit(ctx);
                 } else if do_discard_and_quit {
                     keep_modal = false;
-                    self.force_quit = true;
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.finish_quit(ctx);
                 } else if do_cancel {
                     keep_modal = false;
                     self.status_message = "終了をキャンセルしました".to_string();
@@ -8564,9 +8573,8 @@ impl LzEditorApp {
             ctx.request_repaint();
         } else if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else if !self.window_visible && (self.ipc_handle.is_some() || self.tray_handle.is_some())
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else if !self.window_visible {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 }
@@ -8574,6 +8582,10 @@ impl LzEditorApp {
 impl eframe::App for LzEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.run_frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_tray();
     }
 }
 
@@ -10909,7 +10921,11 @@ mod tests {
         assert!(!daemon_app.window_visible);
         let init_cmds = &out_init.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(init_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(init_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!init_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(
+            out_init.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= std::time::Duration::from_millis(200)
+        );
 
         let mut app = make_test_app();
         app.set_resident_mode(true);
@@ -10926,7 +10942,7 @@ mod tests {
         assert!(app.filer_modal.is_none());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!cmds.contains(&egui::ViewportCommand::Minimized(true)));
         assert!(!cmds.contains(&egui::ViewportCommand::Close));
 
         // 2. IPC Toggle restores window visibility with Minimized(false) + Focus
@@ -10959,7 +10975,7 @@ mod tests {
         let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(x_cmds.contains(&egui::ViewportCommand::CancelClose));
         assert!(x_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(x_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!x_cmds.contains(&egui::ViewportCommand::Minimized(true)));
 
         // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close when clean)
         app.window_visible = true;
@@ -11067,7 +11083,7 @@ mod tests {
         assert!(!app.window_visible);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
 
         // 2. Tray NewBuffer opens a fresh buffer and brings window back to front
         let out_new = ctx.run(egui::RawInput::default(), |ctx| {
@@ -11203,7 +11219,7 @@ mod tests {
             egui::WindowLevel::Normal
         )));
         assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
     }
 }
 

@@ -216,16 +216,12 @@ impl BoundIpcListener {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let reader = BufReader::new(stream);
-                        let mut received_any = false;
                         for line in reader.lines().map_while(Result::ok) {
                             if let Some(cmd) = IpcCommand::parse_wire_line(&line) {
                                 if tx.send(cmd).is_ok() {
-                                    received_any = true;
+                                    on_message();
                                 }
                             }
-                        }
-                        if received_any {
-                            on_message();
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

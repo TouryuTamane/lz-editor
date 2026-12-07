@@ -122,11 +122,19 @@ mod linux_impl {
         pub fn try_recv(&self) -> Option<TrayCommand> {
             self.rx.try_recv().ok()
         }
+
+        /// Explicitly shut down the ksni D-Bus StatusNotifierItem service and wait until
+        /// the item is unregistered from the session bus.
+        pub fn shutdown(&mut self) {
+            if !self.handle.is_closed() {
+                self.handle.shutdown().wait();
+            }
+        }
     }
 
     impl Drop for TrayHandle {
         fn drop(&mut self) {
-            self.handle.shutdown();
+            self.shutdown();
         }
     }
 }
@@ -151,6 +159,8 @@ mod fallback_impl {
         pub fn try_recv(&self) -> Option<TrayCommand> {
             None
         }
+
+        pub fn shutdown(&mut self) {}
     }
 }
 
