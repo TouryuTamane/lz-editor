@@ -14,7 +14,7 @@ use crate::filer::{
     copy_entry, create_dir, create_file, delete_entry, format_size, move_entry, rename_entry,
     ActivePane, FileEntry, FilerState,
 };
-use crate::ipc::{BoundIpcListener, IpcCommand, IpcHandle};
+use crate::ipc::{IpcCommand, IpcHandle};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 // --- Font Size Scaling Constants ---
 const FONT_SIZE_STEP: f32 = 2.0;
@@ -423,6 +424,7 @@ pub struct LzEditorApp {
 
     // Single-instance IPC & TSR resident mode state
     ipc_handle: Option<IpcHandle>,
+    shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     session_resident: bool,
     window_visible: bool,
     force_quit: bool,
@@ -437,14 +439,18 @@ pub struct LzEditorApp {
 const RAISE_PULSE_FRAMES: u8 = 3;
 
 impl LzEditorApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_files: Vec<PathBuf>,
         mut config: AppConfig,
         font_defs: egui::FontDefinitions,
-        bound_ipc: Option<BoundIpcListener>,
+        ipc_handle: Option<IpcHandle>,
+        tray_handle: Option<TrayHandle>,
+        shared_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
         force_resident: bool,
         start_hidden: bool,
+        open_new_buffer_on_start: bool,
     ) -> Self {
         config.sanitize();
         cc.egui_ctx.set_fonts(font_defs);
@@ -455,12 +461,9 @@ impl LzEditorApp {
             o.zoom_with_keyboard = false;
         });
 
-        let ipc_ctx = cc.egui_ctx.clone();
-        let ipc_handle = bound_ipc.map(|listener| {
-            listener.spawn(move || {
-                ipc_ctx.request_repaint();
-            })
-        });
+        if let Ok(mut guard) = shared_egui_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
 
         let mut status_message = String::from(
             "VZ互換: ^E/^S/^D/^X移動  ^Q^F検索  ^Q^A置換  ^Q P印刷  ^Q Q終了  ESCファイラー  F1ヘルプ",
@@ -493,8 +496,13 @@ impl LzEditorApp {
             };
             buffers.push(BufferSlot::new(buf));
         }
+        let mut active_buf = 0;
         if buffers.is_empty() {
             buffers.push(BufferSlot::new(TextBuffer::new()));
+        } else if open_new_buffer_on_start {
+            buffers.push(BufferSlot::new(TextBuffer::new()));
+            active_buf = buffers.len() - 1;
+            status_message = "新規ファイル [無題] を開きました".to_string();
         }
 
         let base_font = config.base_font_size;
@@ -507,7 +515,7 @@ impl LzEditorApp {
         let mut app = Self {
             mode: AppMode::Editor,
             buffers,
-            active_buf: 0,
+            active_buf,
             filer: FilerState::new(initial_dir),
             prefix: PrefixKey::None,
             status_message,
@@ -542,13 +550,14 @@ impl LzEditorApp {
             filer_modal: None,
             search: SearchState::new(),
             ipc_handle,
+            shared_egui_ctx,
             session_resident: force_resident,
             window_visible: !start_hidden,
             force_quit: false,
             initial_hide_pending: start_hidden,
             raise_frames: 0,
             raise_level_active: false,
-            tray_handle: None,
+            tray_handle,
             tray_enabled: true,
             tray_spawn_failed: false,
         };
@@ -1259,6 +1268,11 @@ impl LzEditorApp {
             self.raise_level_active = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // On Wayland, winit's `Window::set_visible(false)` is a no-op; request minimize so the
+        // window actually disappears from the desktop while keeping X11/XWayland pure `Visible(false)`.
+        if is_wayland_backend() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         self.status_message = "常駐待機中（ウィンドウ非表示 / ^Q X で完全終了）".to_string();
     }
 
@@ -1339,10 +1353,12 @@ impl LzEditorApp {
         }
         if self.is_resident_mode() {
             if self.tray_handle.is_none() && !self.tray_spawn_failed {
-                let tray_ctx = ctx.clone();
-                match TrayHandle::spawn(move || {
-                    tray_ctx.request_repaint();
-                }) {
+                if let Ok(mut guard) = self.shared_egui_ctx.lock() {
+                    if guard.is_none() {
+                        *guard = Some(ctx.clone());
+                    }
+                }
+                match TrayHandle::spawn(Arc::clone(&self.shared_egui_ctx)) {
                     Ok(handle) => {
                         self.tray_handle = Some(handle);
                     }
@@ -8520,6 +8536,25 @@ fn detect_system_window_theme() -> egui::SystemTheme {
     egui::SystemTheme::Dark
 }
 
+fn is_wayland_backend() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let forced_x11 = std::env::var("WINIT_UNIX_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("x11"))
+            .unwrap_or(false);
+        if forced_x11 {
+            return false;
+        }
+        std::env::var_os("WAYLAND_DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 impl LzEditorApp {
     /// One full UI frame (shared by `eframe::App::update` and headless input-simulation tests).
     fn run_frame(&mut self, ctx: &egui::Context) {
@@ -8636,6 +8671,7 @@ mod tests {
             search: SearchState::new(),
             mouse_selecting: false,
             ipc_handle: None,
+            shared_egui_ctx: Arc::new(Mutex::new(None)),
             session_resident: false,
             window_visible: true,
             force_quit: false,
@@ -10921,7 +10957,10 @@ mod tests {
         assert!(!daemon_app.window_visible);
         let init_cmds = &out_init.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(init_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(!init_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert_eq!(
+            init_cmds.contains(&egui::ViewportCommand::Minimized(true)),
+            is_wayland_backend()
+        );
         assert!(
             out_init.viewport_output[&egui::ViewportId::ROOT].repaint_delay
                 <= std::time::Duration::from_millis(200)
@@ -10942,7 +10981,10 @@ mod tests {
         assert!(app.filer_modal.is_none());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(!cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert_eq!(
+            cmds.contains(&egui::ViewportCommand::Minimized(true)),
+            is_wayland_backend()
+        );
         assert!(!cmds.contains(&egui::ViewportCommand::Close));
 
         // 2. IPC Toggle restores window visibility with Minimized(false) + Focus
@@ -10975,7 +11017,10 @@ mod tests {
         let x_cmds = &out_x.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(x_cmds.contains(&egui::ViewportCommand::CancelClose));
         assert!(x_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(!x_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert_eq!(
+            x_cmds.contains(&egui::ViewportCommand::Minimized(true)),
+            is_wayland_backend()
+        );
 
         // 4. ^Q -> X in resident mode still performs full quit (ConfirmQuit when dirty, Close when clean)
         app.window_visible = true;
@@ -11083,7 +11128,10 @@ mod tests {
         assert!(!app.window_visible);
         let hide_cmds = &out_hide.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(!hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert_eq!(
+            hide_cmds.contains(&egui::ViewportCommand::Minimized(true)),
+            is_wayland_backend()
+        );
 
         // 2. Tray NewBuffer opens a fresh buffer and brings window back to front
         let out_new = ctx.run(egui::RawInput::default(), |ctx| {
@@ -11219,7 +11267,10 @@ mod tests {
             egui::WindowLevel::Normal
         )));
         assert!(hide_cmds.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(!hide_cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert_eq!(
+            hide_cmds.contains(&egui::ViewportCommand::Minimized(true)),
+            is_wayland_backend()
+        );
     }
 }
 
