@@ -6,6 +6,7 @@ mod filer;
 mod fonts;
 mod icon;
 mod ipc;
+mod macro_engine;
 mod markdown;
 mod print;
 mod search;

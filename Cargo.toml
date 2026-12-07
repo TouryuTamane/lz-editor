@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+encoding_rs = "0.8"
 unicode-width = "0.2"
 
 # Enable winit's Adwaita CSD decorator (with font rendering) on Linux Wayland compositors
