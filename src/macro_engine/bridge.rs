@@ -72,6 +72,105 @@ pub fn command_code_to_vz_keycode(cmd: CommandCode) -> i16 {
     (0x0100 + n) as i16
 }
 
+/// Return the standard VZ display label (from `VZ.DEF` `* C`) for a basic editor command,
+/// used to populate shorthand `#nn` items in `* P` pop-up menus.
+pub fn vz_command_label(cmd: CommandCode) -> Option<&'static str> {
+    let label = match command_code_to_num(cmd) {
+        1 => "直前のコマンド実行",
+        2 => "キーボードマクロ",
+        3 => "エスケープ",
+        4 => "リターン",
+        5 => "↑",
+        6 => "↓",
+        7 => "←",
+        8 => "→",
+        9 => "１語←",
+        10 => "１語→",
+        11 => "論理行頭",
+        12 => "論理行末",
+        13 => "挿入モード",
+        14 => "バックスペース",
+        15 => "１文字削除",
+        16 => "語の先頭まで削除",
+        17 => "語の終りまで削除",
+        18 => "行頭まで削除",
+        19 => "行末まで削除",
+        20 => "削除文字（列）復活",
+        21 => "タブ",
+        22 => "制御文字入力",
+        23 => "１語大／小文字変換",
+        24 => "文字列の複写",
+        25 => "ファイル名の複写",
+        30 => "ページングモード",
+        31 => "ロールアップ",
+        32 => "ロールダウン",
+        33 => "ロールアップ２行",
+        34 => "ロールダウン２行",
+        35 => "ページアップ",
+        36 => "ページダウン",
+        37 => "スムースアップ",
+        38 => "スムースダウン",
+        39 => "画面の上端",
+        40 => "画面の下端",
+        41 => "ファイルの先頭",
+        42 => "ファイルの最後",
+        43 => "直前のカーソル位置",
+        44 => "カーソル位置マーク",
+        45 => "J 指定行番号ジャンプ",
+        46 => "ブロックモード",
+        47 => "行･ブロック削除",
+        48 => "行･ブロック挿入",
+        49 => "行･ブロック記憶",
+        50 => "行･ブロック複写",
+        51 => "C スタックの消去",
+        52 => "B ブロックの先頭／最後",
+        53 => "１行挿入",
+        54 => "U 行の回復",
+        55 => "検索文字列の設定",
+        56 => "文字列の置換",
+        57 => "直前の置換の再実行",
+        58 => "対応する()[]{}<>",
+        59 => "検索文字列の取得",
+        60 => "タグ情報の取得",
+        61 => "文字列の選択複写",
+        62 => "ウィンドウ切替え",
+        63 => "編集テキスト切替え",
+        64 => "分割モード切替え",
+        65 => "分割位置の変更",
+        66 => "L 表示行数切替え",
+        67 => "R Read onlyモード",
+        68 => "I インデントの変更",
+        69 => "テキストの比較",
+        70 => "O ファイルのオープン",
+        71 => "R Read onlyオープン",
+        72 => "N 新規ファイルオープン",
+        73 => "C ファイルのクローズ",
+        74 => "L クローズ･オープン",
+        75 => "S ファイルのセーブ",
+        76 => "A 既存ファイルへ追加",
+        77 => "Q エディタを終了",
+        78 => "E DOSコマンド実行",
+        79 => "P DOS画面出力の参照",
+        80 => "再カスタマイズ",
+        81 => "キーボードマクロ文挿入",
+        82 => "P ファイル名の変更",
+        83 => "プロファイル情報のセーブ",
+        88 => "選択←",
+        89 => "選択→",
+        90 => "選択↑",
+        91 => "選択↓",
+        92 => "先頭／最後",
+        93 => "ウィンドウ切替え",
+        94 => "親ディレクトリ",
+        95 => "DOS画面出力の参照",
+        96 => "エイリアス一覧",
+        97 => "コマンドの展開再表示",
+        98 => "ファイラー",
+        _ => return None,
+    };
+    Some(label)
+}
+
 /// Convert a Unicode `char` to VZ's 16-bit signed integer character representation:
 /// - ASCII (`0x00..=0x7F`): `0x0000..=0x007F`
 /// - Half-width Katakana (`U+FF61..=U+FF9F`): `0x00A1..=0x00DF`
@@ -950,6 +1049,24 @@ pub trait EditorBridge {
 
     /// Read text starting at the cursor on the current line (used by `&n` / `&h`).
     fn cursor_rest_of_line(&self) -> String;
+
+    /// Optional host editor display option `Dc` (show CR/newline marks).
+    fn get_show_newline(&self) -> Option<bool> {
+        None
+    }
+    fn set_show_newline(&mut self, _enabled: bool) {}
+
+    /// Optional host editor display option `Dt` (show TAB/whitespace marks).
+    fn get_show_whitespace(&self) -> Option<bool> {
+        None
+    }
+    fn set_show_whitespace(&mut self, _enabled: bool) {}
+
+    /// Optional host editor read-only / view mode flag `ro`.
+    fn get_read_only(&self) -> Option<bool> {
+        None
+    }
+    fn set_read_only(&mut self, _enabled: bool) {}
 }
 
 /// Self-contained headless editor implementing [`EditorBridge`] over [`TextBuffer`] for unit and

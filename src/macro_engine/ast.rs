@@ -259,6 +259,8 @@ pub struct MacroDef {
     pub id: u8,
     pub kind: MacroKind,
     pub body: Vec<Stmt>,
+    /// Section block scope ID pairing a `* M` section with its following `* P` section(s).
+    pub scope_id: u32,
 }
 
 /// Target action bound to an item in a `* P` (`* Pop up menu`) definition.
@@ -295,6 +297,8 @@ pub struct PopupMenu {
     /// True when the header specifies trailing `-1` (non-interactive banner/help table).
     pub display_only: bool,
     pub items: Vec<PopupMenuItem>,
+    /// Section block scope ID pairing this menu with its preceding `* M` section.
+    pub scope_id: u32,
 }
 
 /// Parsed contents of a VZ `.DEF` customization file (macro and pop-up menu sections).
@@ -320,5 +324,13 @@ impl DefFile {
     /// Look up the first pop-up menu with the given ID.
     pub fn find_menu(&self, id: u8) -> Option<&PopupMenu> {
         self.menus.iter().find(|m| m.id == id)
+    }
+
+    /// Look up a pop-up menu with `id`, prioritizing `scope_id` before falling back to other scopes.
+    pub fn find_menu_in_scope(&self, id: u8, scope_id: u32) -> Option<&PopupMenu> {
+        self.menus
+            .iter()
+            .find(|m| m.id == id && m.scope_id == scope_id)
+            .or_else(|| self.find_menu(id))
     }
 }

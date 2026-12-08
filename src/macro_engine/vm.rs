@@ -2,12 +2,12 @@
 //! for VZ-compatible macros.
 
 use crate::macro_engine::ast::{
-    AssignOp, AssignTarget, BinaryOp, CommandCode, DefFile, Expr, MacroDef, MacroKind, PopupMenu,
-    Stmt, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, CommandCode, DefFile, Expr, MacroDef, MacroKind,
+    PopupItemAction, PopupMenu, PopupMenuItem, Stmt, UnaryOp,
 };
 use crate::macro_engine::bridge::{
     char_to_vz_code, command_code_to_num, command_code_to_vz_keycode, vz_code_to_char,
-    EditorBridge,
+    vz_command_label, EditorBridge,
 };
 use chrono::{Datelike, Local, Timelike};
 use std::collections::HashMap;
@@ -37,11 +37,24 @@ pub enum VmState {
     /// Suspended on `&w(n)` timer wait until `until`.
     WaitingTimer { until: Instant },
     /// Suspended on `!nn` pop-up menu display awaiting user selection (`r`).
-    WaitingPopup { menu_id: u8 },
+    WaitingPopup { menu_id: u8, scope_id: u32 },
     /// Suspended on `&p` blocking key input awaiting next key press (`r`).
     WaitingKeyPause,
     /// Current macro invocation completed cleanly (`.`, `/`, `&q`, or end of body).
     Finished,
+}
+
+/// Outcome returned when the host dispatches a selected pop-up menu item via [`MacroVm::select_popup_item`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupSelectOutcome {
+    /// Pop-up closed and VM resumed (e.g. plain selection, command, or macro launch).
+    Closed,
+    /// Transitioned to a nested submenu (`!nn`) while remaining in [`VmState::WaitingPopup`].
+    SubMenu { menu_id: u8 },
+    /// Toggled a boolean editor option in-place while keeping the pop-up open.
+    ToggledOption { name: String, new_value: i16 },
+    /// Selected a numeric option requiring inline numeric input from the UI.
+    RequestNumericInput { name: String, current_value: i16 },
 }
 
 /// Runtime error raised by [`MacroVm`].
@@ -124,6 +137,8 @@ enum VmOp {
 struct CompiledMacro {
     id: u8,
     kind: MacroKind,
+    /// Section block scope ID pairing this macro with its `* P` pop-up menu block.
+    scope_id: u32,
     /// Index of the owning global/event macro definition (scopes local `nn:` subroutines).
     owner_global_idx: usize,
     ops: Vec<VmOp>,
@@ -142,6 +157,7 @@ impl CompiledMacro {
         Self {
             id: def.id,
             kind: def.kind.clone(),
+            scope_id: def.scope_id,
             owner_global_idx,
             ops: compiler.ops,
             labels: compiler.labels,
@@ -335,6 +351,8 @@ pub struct MacroVm {
     macros: Vec<CompiledMacro>,
     raw_macros: Vec<MacroDef>,
     menus: Vec<PopupMenu>,
+    /// Monotonically increasing scope offset so multiple loaded `.DEF` files never collide.
+    next_scope_base: u32,
     /// Case-insensitive general, register, and option variables (`a`..`y`, `aa`..`yy`, `ax`..`di`, etc.).
     vars: HashMap<String, i16>,
     /// Return value register `r`.
@@ -368,6 +386,7 @@ impl MacroVm {
             macros: Vec::new(),
             raw_macros: Vec::new(),
             menus: Vec::new(),
+            next_scope_base: 0,
             vars: HashMap::new(),
             reg_r: 0,
             internal_reg: 0,
@@ -398,26 +417,203 @@ impl MacroVm {
         &self.menus
     }
 
-    /// Find the latest loaded pop-up menu with `id`.
+    /// Return the section scope ID of the active popup or currently executing macro frame.
+    pub fn active_scope_id(&self) -> Option<u32> {
+        if let VmState::WaitingPopup { scope_id, .. } = self.state {
+            return Some(scope_id);
+        }
+        self.call_stack
+            .last()
+            .and_then(|f| self.macros.get(f.macro_idx))
+            .map(|m| m.scope_id)
+    }
+
+    /// Return the title of the currently executing global macro (used as fallback popup title).
+    pub fn active_macro_title(&self) -> Option<&str> {
+        for frame in self.call_stack.iter().rev() {
+            if let Some(m) = self.macros.get(frame.macro_idx) {
+                if let MacroKind::Global { title, .. } = &m.kind {
+                    if !title.is_empty() {
+                        return Some(title.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Find a pop-up menu with `id`, prioritizing `scope_id` before falling back to other scopes.
+    pub fn find_menu_in_scope(&self, id: u8, scope_id: u32) -> Option<&PopupMenu> {
+        self.menus
+            .iter()
+            .rev()
+            .find(|m| m.id == id && m.scope_id == scope_id)
+            .or_else(|| self.menus.iter().rev().find(|m| m.id == id))
+    }
+
+    /// Find the pop-up menu with `id`, prioritizing the currently executing macro's section scope.
     pub fn find_menu(&self, id: u8) -> Option<&PopupMenu> {
-        self.menus.iter().rev().find(|m| m.id == id)
+        if let Some(scope_id) = self.active_scope_id() {
+            self.find_menu_in_scope(id, scope_id)
+        } else {
+            self.menus.iter().rev().find(|m| m.id == id)
+        }
+    }
+
+    /// Build the dynamic `!99` macro menu listing all loaded titled global macros.
+    pub fn build_dynamic_macro_menu(&self) -> PopupMenu {
+        let mut items = Vec::new();
+        for m in &self.raw_macros {
+            if let MacroKind::Global { keys, title } = &m.kind {
+                if !title.is_empty() {
+                    let display = if let Some(first_key) = keys.first() {
+                        format!("{:<26} {}", title, first_key)
+                    } else {
+                        title.clone()
+                    };
+                    items.push(PopupMenuItem {
+                        label: Some(display),
+                        action: PopupItemAction::Macro(m.id),
+                    });
+                }
+            }
+        }
+        let count = items.len() as u16;
+        PopupMenu {
+            id: 99,
+            title: "【マクロメニュー】".to_string(),
+            width: 42,
+            item_count: count,
+            value_width: None,
+            display_only: false,
+            items,
+            scope_id: 0,
+        }
+    }
+
+    /// Resolve a pop-up menu for display (`!99` builds the dynamic macro list; others use scope lookup).
+    pub fn resolve_popup_menu(&self, menu_id: u8, scope_id: u32) -> Option<PopupMenu> {
+        if menu_id == 99 {
+            Some(self.build_dynamic_macro_menu())
+        } else {
+            self.find_menu_in_scope(menu_id, scope_id).cloned()
+        }
+    }
+
+    /// Format a pop-up menu item's display label, filling in omitted `#nn` / `&nn` / `!nn` labels
+    /// and expanding `$var` placeholders.
+    pub fn format_popup_item_label(
+        &self,
+        item: &PopupMenuItem,
+        scope_id: u32,
+        bridge: &dyn EditorBridge,
+    ) -> String {
+        let raw = if let Some(ref lbl) = item.label {
+            lbl.clone()
+        } else {
+            match &item.action {
+                PopupItemAction::Command(cmd) => vz_command_label(*cmd)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("#{:02}", command_code_to_num(*cmd))),
+                PopupItemAction::Macro(id) => self
+                    .raw_macros
+                    .iter()
+                    .rev()
+                    .find(|m| m.id == *id && matches!(m.kind, MacroKind::Global { .. }))
+                    .and_then(|m| match &m.kind {
+                        MacroKind::Global { title, .. } if !title.is_empty() => {
+                            Some(title.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("&{:02}", id)),
+                PopupItemAction::SubMenu(id) => self
+                    .find_menu_in_scope(*id, scope_id)
+                    .filter(|m| !m.title.is_empty())
+                    .map(|m| m.title.clone())
+                    .unwrap_or_else(|| format!("!{:02}", id)),
+                PopupItemAction::Option(opt) => opt.clone(),
+                PopupItemAction::None => String::new(),
+            }
+        };
+        self.expand_label_vars(&raw, bridge)
+    }
+
+    /// Returns `true` if `opt_name` is a numeric VZ option (prompt for number instead of bool toggle).
+    pub fn is_numeric_option(opt_name: &str) -> bool {
+        matches!(
+            opt_name.to_ascii_lowercase().as_str(),
+            "we" | "wd"
+                | "pg"
+                | "tc"
+                | "ht"
+                | "ta"
+                | "tb"
+                | "rs"
+                | "wl"
+                | "lc"
+                | "ci"
+                | "co"
+                | "fw"
+                | "fv"
+                | "fs"
+                | "fo"
+                | "bt"
+                | "bq"
+                | "bf"
+                | "bo"
+                | "bm"
+                | "ba"
+                | "hs"
+                | "hf"
+                | "hx"
+                | "ha"
+                | "bl"
+                | "bc"
+                | "bu"
+                | "gv"
+                | "em"
+                | "sw"
+                | "ft"
+        )
+    }
+
+    /// Returns `true` if any loaded global macro has a trigger key starting with `prefix` (e.g. `"[ESC]"`).
+    pub fn has_macro_with_key_prefix(&self, prefix: &str) -> bool {
+        let prefix_upper = prefix.to_ascii_uppercase();
+        self.macros.iter().any(|m| {
+            matches!(
+                &m.kind,
+                MacroKind::Global { keys, .. }
+                    if keys.iter().any(|k| k.to_ascii_uppercase().starts_with(&prefix_upper))
+            )
+        })
     }
 
     /// Load all macros and pop-up menus from a parsed [`DefFile`] into this VM.
     pub fn load_def_file(&mut self, def: &DefFile) {
+        let scope_base = self.next_scope_base;
+        let mut max_local_scope = 0u32;
         let mut current_owner = self.macros.len();
         for m in &def.macros {
+            max_local_scope = max_local_scope.max(m.scope_id);
+            let mut remapped = m.clone();
+            remapped.scope_id = scope_base + m.scope_id;
             let next_idx = self.macros.len();
-            if !matches!(m.kind, MacroKind::Local) {
+            if !matches!(remapped.kind, MacroKind::Local) {
                 current_owner = next_idx;
             }
-            let compiled = CompiledMacro::compile(m, current_owner);
+            let compiled = CompiledMacro::compile(&remapped, current_owner);
             self.macros.push(compiled);
-            self.raw_macros.push(m.clone());
+            self.raw_macros.push(remapped);
         }
         for menu in &def.menus {
-            self.menus.push(menu.clone());
+            max_local_scope = max_local_scope.max(menu.scope_id);
+            let mut remapped = menu.clone();
+            remapped.scope_id = scope_base + menu.scope_id;
+            self.menus.push(remapped);
         }
+        self.next_scope_base = scope_base + max_local_scope + 1;
     }
 
     /// Load a standalone slice of statements as a temporary macro `#90` and prepare it for execution.
@@ -429,6 +625,7 @@ impl MacroVm {
                 title: "inline".to_string(),
             },
             body: stmts,
+            scope_id: 0,
         };
         let idx = self.macros.len();
         self.macros.push(CompiledMacro::compile(&def, idx));
@@ -529,6 +726,90 @@ impl MacroVm {
         }
     }
 
+    /// Dispatch the [`PopupItemAction`] bound to `menu.items[selected_idx]`.
+    pub fn select_popup_item(
+        &mut self,
+        menu: &PopupMenu,
+        selected_idx: usize,
+        bridge: &mut dyn EditorBridge,
+    ) -> PopupSelectOutcome {
+        if !matches!(self.state, VmState::WaitingPopup { .. }) {
+            return PopupSelectOutcome::Closed;
+        }
+        if menu.display_only {
+            self.resume_popup(0);
+            return PopupSelectOutcome::Closed;
+        }
+        let Some(item) = menu.items.get(selected_idx) else {
+            self.resume_popup(-1);
+            return PopupSelectOutcome::Closed;
+        };
+
+        match &item.action {
+            PopupItemAction::None => {
+                self.resume_popup(selected_idx as i16);
+                PopupSelectOutcome::Closed
+            }
+            PopupItemAction::SubMenu(sub_id) => {
+                let target_scope = if menu.scope_id != 0 {
+                    menu.scope_id
+                } else {
+                    self.active_scope_id().unwrap_or(0)
+                };
+                self.state = VmState::WaitingPopup {
+                    menu_id: *sub_id,
+                    scope_id: target_scope,
+                };
+                PopupSelectOutcome::SubMenu { menu_id: *sub_id }
+            }
+            PopupItemAction::Command(cmd) => {
+                self.last_cmd_num = command_code_to_num(*cmd) as i16;
+                let res = bridge.execute_command(*cmd);
+                self.resume_popup(res);
+                PopupSelectOutcome::Closed
+            }
+            PopupItemAction::Macro(macro_id) => {
+                self.reg_r = selected_idx as i16;
+                self.internal_reg = bridge.get_system_mode();
+                self.state = VmState::Running;
+                let target_idx = self
+                    .macros
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, m)| m.id == *macro_id && matches!(m.kind, MacroKind::Global { .. }))
+                    .or_else(|| {
+                        self.macros
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, m)| m.id == *macro_id)
+                    })
+                    .map(|(i, _)| i);
+                if let Some(idx) = target_idx {
+                    let _ = self.push_call_frame(idx);
+                }
+                PopupSelectOutcome::Closed
+            }
+            PopupItemAction::Option(opt_name) => {
+                let cur = self.get_var(opt_name, bridge);
+                if Self::is_numeric_option(opt_name) {
+                    PopupSelectOutcome::RequestNumericInput {
+                        name: opt_name.clone(),
+                        current_value: cur,
+                    }
+                } else {
+                    let next = if cur == 0 { 1 } else { 0 };
+                    self.set_var(opt_name, next, bridge);
+                    PopupSelectOutcome::ToggledOption {
+                        name: opt_name.clone(),
+                        new_value: next,
+                    }
+                }
+            }
+        }
+    }
+
     /// Resume from [`VmState::WaitingKeyPause`] (`&p`) with a VZ 16-bit keycode.
     pub fn resume_key_pause(&mut self, key_code: i16) {
         if self.state == VmState::WaitingKeyPause {
@@ -561,7 +842,11 @@ impl MacroVm {
             "ly" | "ky" => bridge.get_screen_pos().1 as i16,
             "wx" => bridge.get_window_size().0 as i16,
             "wy" => bridge.get_window_size().1 as i16,
-            "we" | "wd" => bridge.get_window_size().2 as i16,
+            "we" | "wd" => self
+                .vars
+                .get("we")
+                .copied()
+                .unwrap_or(bridge.get_window_size().2 as i16),
             "wn" => bridge.get_buffer_info().0 as i16,
             "wc" => bridge.get_buffer_info().1 as i16,
             "wt" => *self.vars.get("wt").unwrap_or(&0),
@@ -571,6 +856,18 @@ impl MacroVm {
             "mr" => bridge.get_dirty_flag(),
             "ei" => i16::from(bridge.get_auto_indent()),
             "ek" => i16::from(bridge.get_paste_advance()),
+            "dc" => bridge
+                .get_show_newline()
+                .map(i16::from)
+                .unwrap_or_else(|| *self.vars.get("dc").unwrap_or(&0)),
+            "dt" => bridge
+                .get_show_whitespace()
+                .map(i16::from)
+                .unwrap_or_else(|| *self.vars.get("dt").unwrap_or(&0)),
+            "ro" => bridge
+                .get_read_only()
+                .map(i16::from)
+                .unwrap_or_else(|| *self.vars.get("ro").unwrap_or(&0)),
             "ht" => bridge.get_tab_width(),
             "cm" => self.last_cmd_num,
             "rn" => self.rng_seed as i16,
@@ -592,6 +889,21 @@ impl MacroVm {
             "mr" => bridge.set_dirty_flag(val),
             "ei" => bridge.set_auto_indent(val != 0),
             "ek" => bridge.set_paste_advance(val != 0),
+            "dc" => {
+                self.vars.insert(key, i16::from(val != 0));
+                bridge.set_show_newline(val != 0);
+            }
+            "dt" => {
+                self.vars.insert(key, i16::from(val != 0));
+                bridge.set_show_whitespace(val != 0);
+            }
+            "ro" => {
+                self.vars.insert(key, i16::from(val != 0));
+                bridge.set_read_only(val != 0);
+            }
+            "we" | "wd" => {
+                self.vars.insert("we".to_string(), val.clamp(2, 250));
+            }
             "ht" => bridge.set_tab_width(val),
             "cm" => self.last_cmd_num = val,
             "rn" => {
@@ -739,7 +1051,8 @@ impl MacroVm {
                 }
                 VmOp::PopupMenu(menu_id) => {
                     bridge.set_silent(false);
-                    self.state = VmState::WaitingPopup { menu_id };
+                    let scope_id = self.macros[macro_idx].scope_id;
+                    self.state = VmState::WaitingPopup { menu_id, scope_id };
                     return Ok(self.state.clone());
                 }
                 VmOp::Call(target_id) => {
@@ -1479,17 +1792,21 @@ impl MacroVm {
             "e" => {
                 let code = self.eval_string_arg(args, 0, bridge)?;
                 if let Ok(stmts) = crate::macro_engine::parser::parse_macro_stmts(&code) {
+                    let (owner, scope_id) = self
+                        .call_stack
+                        .last()
+                        .map(|f| {
+                            let m = &self.macros[f.macro_idx];
+                            (m.owner_global_idx, m.scope_id)
+                        })
+                        .unwrap_or((self.macros.len(), 0));
                     let def = MacroDef {
                         id: 99,
                         kind: MacroKind::Local,
                         body: stmts,
+                        scope_id,
                     };
                     let idx = self.macros.len();
-                    let owner = self
-                        .call_stack
-                        .last()
-                        .map(|f| self.macros[f.macro_idx].owner_global_idx)
-                        .unwrap_or(idx);
                     self.macros.push(CompiledMacro::compile(&def, owner));
                     self.raw_macros.push(def);
                     self.push_call_frame(idx)?;

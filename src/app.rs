@@ -15,10 +15,10 @@ use crate::filer::{
     ActivePane, FileEntry, FilerState,
 };
 use crate::ipc::{self, BoundIpcListener, IpcCommand, IpcHandle};
-use crate::macro_engine::ast::CommandCode;
-use crate::macro_engine::bridge::{BufferMacroState, EditorBridge};
+use crate::macro_engine::ast::{CommandCode, PopupItemAction, PopupMenu};
+use crate::macro_engine::bridge::{command_code_to_num, BufferMacroState, EditorBridge};
 use crate::macro_engine::parser::parse_def_file;
-use crate::macro_engine::vm::{MacroVm, VmState};
+use crate::macro_engine::vm::{MacroVm, PopupSelectOutcome, VmState};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
@@ -118,6 +118,7 @@ enum PrefixKey {
     None,
     CtrlQ,
     CtrlK,
+    Escape,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,9 +445,10 @@ pub struct LzEditorApp {
     // VZ-compatible macro VM & per-session buffer bridge state
     macro_vm: MacroVm,
     macro_state: BufferMacroState,
-    #[allow(dead_code)]
     read_only: bool,
     macro_popup_selected: usize,
+    macro_popup_last_key: Option<(u8, u32)>,
+    macro_popup_numeric_input: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -554,6 +556,8 @@ impl LzEditorApp {
             macro_state: BufferMacroState::default(),
             read_only: child_opts.read_only,
             macro_popup_selected: 0,
+            macro_popup_last_key: None,
+            macro_popup_numeric_input: None,
         };
 
         let mut restored_session = false;
@@ -3169,11 +3173,16 @@ impl LzEditorApp {
 
                     let ctrl = modifiers.ctrl || modifiers.command;
 
-                    // 1. Two-stroke VZ prefix keys (^Q, ^K)
+                    // 1. Two-stroke VZ prefix keys (^Q, ^K, ESC)
                     match self.prefix {
                         PrefixKey::CtrlQ => {
                             suppress_text_this_frame = true;
                             self.prefix = PrefixKey::None;
+                            if key != Key::Escape
+                                && self.try_launch_macro_for_key(PrefixKey::CtrlQ, key, modifiers)
+                            {
+                                continue;
+                            }
                             match key {
                                 Key::Q => {
                                     self.request_soft_quit(ctx);
@@ -3244,6 +3253,11 @@ impl LzEditorApp {
                         PrefixKey::CtrlK => {
                             suppress_text_this_frame = true;
                             self.prefix = PrefixKey::None;
+                            if key != Key::Escape
+                                && self.try_launch_macro_for_key(PrefixKey::CtrlK, key, modifiers)
+                            {
+                                continue;
+                            }
                             match key {
                                 Key::D => {
                                     self.trigger_save();
@@ -3264,39 +3278,76 @@ impl LzEditorApp {
                             }
                             continue;
                         }
+                        PrefixKey::Escape => {
+                            suppress_text_this_frame = true;
+                            self.prefix = PrefixKey::None;
+                            if key == Key::Escape {
+                                self.enter_filer();
+                                return;
+                            }
+                            if self.try_launch_macro_for_key(PrefixKey::Escape, key, modifiers) {
+                                continue;
+                            }
+                            self.status_message = format!("未定義の ESC コマンド: {key:?}");
+                            continue;
+                        }
                         PrefixKey::None => {}
                     }
 
-                    // 2. Function keys F1..F10
-                    let fkey_action = match key {
-                        Key::F1 => Some(EditorAction::ToggleHelp),
-                        Key::F2 => Some(EditorAction::NewBuffer),
-                        Key::F3 => Some(EditorAction::OpenFile),
-                        Key::F4 => Some(EditorAction::MoveLineStart),
-                        Key::F5 => Some(EditorAction::MoveLineEnd),
-                        Key::F6 => Some(EditorAction::DeleteLine),
-                        Key::F7 => Some(EditorAction::MoveWordLeft),
-                        Key::F8 => Some(EditorAction::MoveWordRight),
-                        Key::F9 => Some(EditorAction::SwitchToFiler),
-                        Key::F10 => Some(EditorAction::SaveFile),
-                        _ => None,
-                    };
-                    if let Some(action) = fkey_action {
-                        suppress_text_this_frame = true;
-                        self.execute_editor_action(action);
-                        if self.mode == AppMode::Filer {
-                            return;
+                    // 2. Function keys F1..F10 (check loaded VZ macro triggers first, including Shift/Ctrl)
+                    if matches!(
+                        key,
+                        Key::F1
+                            | Key::F2
+                            | Key::F3
+                            | Key::F4
+                            | Key::F5
+                            | Key::F6
+                            | Key::F7
+                            | Key::F8
+                            | Key::F9
+                            | Key::F10
+                    ) {
+                        if self.try_launch_macro_for_key(PrefixKey::None, key, modifiers) {
+                            suppress_text_this_frame = true;
+                            continue;
                         }
-                        continue;
+                        let fkey_action = match key {
+                            Key::F1 => Some(EditorAction::ToggleHelp),
+                            Key::F2 => Some(EditorAction::NewBuffer),
+                            Key::F3 => Some(EditorAction::OpenFile),
+                            Key::F4 => Some(EditorAction::MoveLineStart),
+                            Key::F5 => Some(EditorAction::MoveLineEnd),
+                            Key::F6 => Some(EditorAction::DeleteLine),
+                            Key::F7 => Some(EditorAction::MoveWordLeft),
+                            Key::F8 => Some(EditorAction::MoveWordRight),
+                            Key::F9 => Some(EditorAction::SwitchToFiler),
+                            Key::F10 => Some(EditorAction::SaveFile),
+                            _ => None,
+                        };
+                        if let Some(action) = fkey_action {
+                            suppress_text_this_frame = true;
+                            self.execute_editor_action(action);
+                            if self.mode == AppMode::Filer {
+                                return;
+                            }
+                            continue;
+                        }
                     }
 
-                    // 3. ESC: close help or search bar first; otherwise switch immediately to 2-pane Filer!
+                    // 3. ESC: close help or search bar first; if [ESC]* macros are loaded enter ESC prefix;
+                    //    otherwise switch immediately to 2-pane Filer!
                     if key == Key::Escape {
                         suppress_text_this_frame = true;
                         if self.show_help {
                             self.show_help = false;
                         } else if self.search.open {
                             self.close_search_bar(ctx);
+                        } else if self.macro_vm.has_macro_with_key_prefix("[ESC]") {
+                            self.prefix = PrefixKey::Escape;
+                            self.status_message =
+                                "ESC-  [M:マクロメニュー  D:二重化  U:やり直し  I:挿入  X:全閉  ESC:ファイラー]"
+                                    .to_string();
                         } else {
                             self.enter_filer();
                             return;
@@ -3306,6 +3357,15 @@ impl LzEditorApp {
 
                     // 3.5. Font size zoom (Ctrl++ / Ctrl+= / Ctrl+- / Ctrl+0)
                     if self.handle_font_zoom_key(key, modifiers) {
+                        suppress_text_this_frame = true;
+                        continue;
+                    }
+
+                    // 3.55. Single-stroke loaded VZ macro keys (@M, @D, ^[TAB], ^L, etc.)
+                    if ((modifiers.alt && !ctrl && !modifiers.shift)
+                        || (ctrl && !modifiers.alt && matches!(key, Key::Tab | Key::L)))
+                        && self.try_launch_macro_for_key(PrefixKey::None, key, modifiers)
+                    {
                         suppress_text_this_frame = true;
                         continue;
                     }
@@ -4229,6 +4289,7 @@ impl LzEditorApp {
                             let ptext = match self.prefix {
                                 PrefixKey::CtrlQ => "^Q-",
                                 PrefixKey::CtrlK => "^K-",
+                                PrefixKey::Escape => "ESC-",
                                 PrefixKey::None => "",
                             };
                             egui::Frame::NONE
@@ -4391,6 +4452,7 @@ impl LzEditorApp {
                             let ptext = match self.prefix {
                                 PrefixKey::CtrlQ => "^Q-",
                                 PrefixKey::CtrlK => "^K-",
+                                PrefixKey::Escape => "ESC-",
                                 PrefixKey::None => "",
                             };
                             egui::Frame::NONE
@@ -8756,6 +8818,7 @@ impl LzEditorApp {
         self.render_settings_dialog(ctx);
         self.render_filer_modal(ctx);
         self.render_inline_path_prompt(ctx);
+        self.render_macro_popup(ctx);
 
         // Re-sync after rendering (mode / dialog / search-focus may have changed this frame) so
         // the holder already has focus when the next frame's input is processed by egui.
@@ -8778,6 +8841,236 @@ impl LzEditorApp {
 }
 
 impl LzEditorApp {
+    fn step_macro_vm_once(&mut self) {
+        self.macro_state.window_cols = self.last_wrap_cols.max(20);
+        self.macro_state.window_rows = self.last_visible_lines.max(5);
+        let mut vm = std::mem::take(&mut self.macro_vm);
+        if let Err(err) = vm.run_steps(self, 4000) {
+            self.status_message = format!("マクロ実行エラー: {}", err);
+            vm.abort();
+        }
+        self.macro_vm = vm;
+        if self.macro_state.redraw_requests > 0 {
+            self.macro_state.redraw_requests = 0;
+            self.need_scroll_to_cursor = true;
+        }
+    }
+
+    fn egui_key_to_vz_key_specs(
+        prefix: PrefixKey,
+        key: Key,
+        modifiers: egui::Modifiers,
+    ) -> Vec<String> {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        let mut specs = Vec::new();
+
+        let key_token: Option<&str> = match key {
+            Key::A => Some("A"),
+            Key::B => Some("B"),
+            Key::C => Some("C"),
+            Key::D => Some("D"),
+            Key::E => Some("E"),
+            Key::F => Some("F"),
+            Key::G => Some("G"),
+            Key::H => Some("H"),
+            Key::I => Some("I"),
+            Key::J => Some("J"),
+            Key::K => Some("K"),
+            Key::L => Some("L"),
+            Key::M => Some("M"),
+            Key::N => Some("N"),
+            Key::O => Some("O"),
+            Key::P => Some("P"),
+            Key::Q => Some("Q"),
+            Key::R => Some("R"),
+            Key::S => Some("S"),
+            Key::T => Some("T"),
+            Key::U => Some("U"),
+            Key::V => Some("V"),
+            Key::W => Some("W"),
+            Key::X => Some("X"),
+            Key::Y => Some("Y"),
+            Key::Z => Some("Z"),
+            Key::Num0 => Some("0"),
+            Key::Num1 => Some("1"),
+            Key::Num2 => Some("2"),
+            Key::Num3 => Some("3"),
+            Key::Num4 => Some("4"),
+            Key::Num5 => Some("5"),
+            Key::Num6 => Some("6"),
+            Key::Num7 => Some("7"),
+            Key::Num8 => Some("8"),
+            Key::Num9 => Some("9"),
+            Key::OpenBracket => Some("["),
+            Key::CloseBracket => Some("]"),
+            Key::Backslash => Some("\\"),
+            Key::Backtick => Some("@"),
+            Key::Minus => Some("-"),
+            Key::Equals => Some("^"),
+            _ => None,
+        };
+
+        match prefix {
+            PrefixKey::CtrlQ => {
+                if let Some(tok) = key_token {
+                    specs.push(format!("^Q{tok}"));
+                }
+            }
+            PrefixKey::CtrlK => {
+                if let Some(tok) = key_token {
+                    specs.push(format!("^K{tok}"));
+                }
+            }
+            PrefixKey::Escape => {
+                if let Some(tok) = key_token {
+                    specs.push(format!("[ESC]{tok}"));
+                }
+            }
+            PrefixKey::None => {
+                let fnum = match key {
+                    Key::F1 => Some(1),
+                    Key::F2 => Some(2),
+                    Key::F3 => Some(3),
+                    Key::F4 => Some(4),
+                    Key::F5 => Some(5),
+                    Key::F6 => Some(6),
+                    Key::F7 => Some(7),
+                    Key::F8 => Some(8),
+                    Key::F9 => Some(9),
+                    Key::F10 => Some(10),
+                    _ => None,
+                };
+                if let Some(n) = fnum {
+                    if modifiers.shift {
+                        specs.push(format!("\\[F{n:02}]"));
+                    } else if ctrl {
+                        specs.push(format!("^[F{n:02}]"));
+                    } else {
+                        specs.push(format!("[F{n:02}]"));
+                    }
+                    return specs;
+                }
+
+                if modifiers.alt && !ctrl {
+                    if let Some(tok) = key_token {
+                        specs.push(format!("@{tok}"));
+                    }
+                    return specs;
+                }
+
+                if ctrl && !modifiers.alt {
+                    if key == Key::Tab {
+                        specs.push("^[TAB]".to_string());
+                    } else if let Some(tok) = key_token {
+                        specs.push(format!("^{tok}"));
+                    }
+                }
+            }
+        }
+        specs
+    }
+
+    fn try_launch_macro_for_key(
+        &mut self,
+        prefix: PrefixKey,
+        key: Key,
+        modifiers: egui::Modifiers,
+    ) -> bool {
+        if self.macro_vm.macros().is_empty() {
+            return false;
+        }
+        let specs = Self::egui_key_to_vz_key_specs(prefix, key, modifiers);
+        let sys_mode = self.get_system_mode();
+        for spec in specs {
+            if self.macro_vm.launch_macro_by_key(&spec, sys_mode) {
+                self.macro_popup_selected = 0;
+                self.macro_popup_last_key = None;
+                self.macro_popup_numeric_input = None;
+                self.step_macro_vm_once();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn popup_item_is_selectable(menu: &PopupMenu, idx: usize) -> bool {
+        if menu.display_only {
+            return false;
+        }
+        let Some(item) = menu.items.get(idx) else {
+            return false;
+        };
+        if item.action != PopupItemAction::None {
+            return true;
+        }
+        // If all items are pure label items (PopupItemAction::None), every item is selectable.
+        // Otherwise, a label-only item inside an action menu (e.g. `EMS free/total` banner in !03)
+        // is treated as a non-selectable informational/separator row.
+        !menu
+            .items
+            .iter()
+            .any(|it| it.action != PopupItemAction::None)
+    }
+
+    fn first_selectable_popup_idx(menu: &PopupMenu) -> usize {
+        (0..menu.items.len())
+            .find(|&i| Self::popup_item_is_selectable(menu, i))
+            .unwrap_or(0)
+    }
+
+    fn step_popup_selection(menu: &PopupMenu, cur: usize, delta: isize) -> usize {
+        let len = menu.items.len();
+        if len == 0 {
+            return 0;
+        }
+        for step in 1..=len {
+            let next = ((cur as isize + delta * step as isize).rem_euclid(len as isize)) as usize;
+            if Self::popup_item_is_selectable(menu, next) {
+                return next;
+            }
+        }
+        cur.min(len - 1)
+    }
+
+    fn popup_item_initial_char(label: &str) -> Option<char> {
+        let ch = label.trim_start().chars().next()?;
+        if ch.is_ascii_alphanumeric() || ch == '\\' {
+            Some(ch.to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    fn dispatch_popup_selection(&mut self, menu: &PopupMenu, selected_idx: usize) {
+        let mut vm = std::mem::take(&mut self.macro_vm);
+        let outcome = vm.select_popup_item(menu, selected_idx, self);
+        self.macro_vm = vm;
+        match outcome {
+            PopupSelectOutcome::Closed => {
+                self.macro_popup_numeric_input = None;
+                self.macro_popup_last_key = None;
+            }
+            PopupSelectOutcome::SubMenu { .. } => {
+                self.macro_popup_numeric_input = None;
+                self.macro_popup_last_key = None;
+                self.macro_popup_selected = 0;
+            }
+            PopupSelectOutcome::ToggledOption { name, new_value } => {
+                self.status_message = format!(
+                    "オプション {} = {}",
+                    name,
+                    if new_value != 0 { "ON" } else { "OFF" }
+                );
+            }
+            PopupSelectOutcome::RequestNumericInput {
+                name,
+                current_value,
+            } => {
+                self.macro_popup_numeric_input = Some((name, current_value.to_string()));
+            }
+        }
+    }
+
     fn pump_macro_keys_and_step(&mut self, ctx: &egui::Context) {
         self.macro_state.window_cols = self.last_wrap_cols.max(20);
         self.macro_state.window_rows = self.last_visible_lines.max(5);
@@ -8816,36 +9109,102 @@ impl LzEditorApp {
             self.macro_state.key_queue.push_back(code);
         }
 
-        // Handle active popup menu (!nn) if the VM is waiting on one
-        if let VmState::WaitingPopup { menu_id } = *self.macro_vm.state() {
-            if let Some(menu) = self.macro_vm.find_menu(menu_id).cloned() {
-                let len = menu.items.len();
+        // Handle active popup menu (!nn / !99) if the VM is waiting on one
+        if let VmState::WaitingPopup { menu_id, scope_id } = *self.macro_vm.state() {
+            if let Some(menu) = self.macro_vm.resolve_popup_menu(menu_id, scope_id) {
+                if self.macro_popup_last_key != Some((menu_id, scope_id)) {
+                    self.macro_popup_last_key = Some((menu_id, scope_id));
+                    self.macro_popup_selected = Self::first_selectable_popup_idx(&menu);
+                    self.macro_popup_numeric_input = None;
+                }
+
+                let formatted_labels: Vec<String> = menu
+                    .items
+                    .iter()
+                    .map(|it| self.macro_vm.format_popup_item_label(it, scope_id, self))
+                    .collect();
+
                 while let Some(k) = self.macro_state.key_queue.pop_front() {
+                    // Inline numeric input mode for numeric options (WE, PG, etc.)
+                    if let Some((opt_name, mut buf)) = self.macro_popup_numeric_input.take() {
+                        match k {
+                            0x1B => {
+                                // Cancel numeric edit, stay in popup
+                            }
+                            0x0D => {
+                                if let Ok(v) = buf.trim().parse::<i16>() {
+                                    let mut vm = std::mem::take(&mut self.macro_vm);
+                                    vm.set_var(&opt_name, v, self);
+                                    self.macro_vm = vm;
+                                    self.status_message = format!("オプション {} = {}", opt_name, v);
+                                }
+                            }
+                            0x08 => {
+                                buf.pop();
+                                self.macro_popup_numeric_input = Some((opt_name, buf));
+                            }
+                            c if (b'0' as i16..=b'9' as i16).contains(&c)
+                                || (c == b'-' as i16 && buf.is_empty()) =>
+                            {
+                                buf.push(c as u8 as char);
+                                self.macro_popup_numeric_input = Some((opt_name, buf));
+                            }
+                            _ => {
+                                self.macro_popup_numeric_input = Some((opt_name, buf));
+                            }
+                        }
+                        continue;
+                    }
+
+                    if menu.display_only {
+                        // Any ESC/Enter/Space dismisses a display-only banner/help popup
+                        if matches!(k, 0x1B | 0x0D | 0x20) {
+                            self.macro_vm.resume_popup(if k == 0x1B { -1 } else { 0 });
+                            self.macro_popup_last_key = None;
+                            break;
+                        }
+                        continue;
+                    }
+
                     match k {
                         0x1B => {
                             self.macro_vm.resume_popup(-1);
+                            self.macro_popup_last_key = None;
                             break;
                         }
                         0x0D => {
-                            self.macro_vm.resume_popup(self.macro_popup_selected as i16);
+                            let sel = self.macro_popup_selected;
+                            self.dispatch_popup_selection(&menu, sel);
                             break;
                         }
                         0x05 | 0x1E => {
-                            if len > 0 {
-                                self.macro_popup_selected =
-                                    (self.macro_popup_selected + len - 1) % len;
-                            }
+                            self.macro_popup_selected =
+                                Self::step_popup_selection(&menu, self.macro_popup_selected, -1);
                         }
                         0x18 | 0x1F => {
-                            if len > 0 {
-                                self.macro_popup_selected = (self.macro_popup_selected + 1) % len;
-                            }
+                            self.macro_popup_selected =
+                                Self::step_popup_selection(&menu, self.macro_popup_selected, 1);
                         }
-                        c if (b'1' as i16..=b'9' as i16).contains(&c) => {
-                            let idx = (c - b'1' as i16) as usize;
-                            if idx < len {
-                                self.macro_vm.resume_popup(idx as i16);
+                        c if (0x20..=0x7E).contains(&c) => {
+                            let ch_upper = (c as u8 as char).to_ascii_uppercase();
+                            // 1. Match item initial character (e.g. 'O', 'C', 'S', '\\')
+                            let initial_match = formatted_labels.iter().enumerate().find(|(i, lbl)| {
+                                Self::popup_item_is_selectable(&menu, *i)
+                                    && Self::popup_item_initial_char(lbl) == Some(ch_upper)
+                            });
+                            if let Some((idx, _)) = initial_match {
+                                self.macro_popup_selected = idx;
+                                self.dispatch_popup_selection(&menu, idx);
                                 break;
+                            }
+                            // 2. Fallback: 1..9 quick index selection
+                            if (b'1' as i16..=b'9' as i16).contains(&c) {
+                                let idx = (c - b'1' as i16) as usize;
+                                if Self::popup_item_is_selectable(&menu, idx) {
+                                    self.macro_popup_selected = idx;
+                                    self.dispatch_popup_selection(&menu, idx);
+                                    break;
+                                }
                             }
                         }
                         _ => {}
@@ -8853,18 +9212,187 @@ impl LzEditorApp {
                 }
             } else {
                 self.macro_vm.resume_popup(-1);
+                self.macro_popup_last_key = None;
             }
         }
 
+        self.step_macro_vm_once();
+    }
+
+    fn render_macro_popup(&mut self, ctx: &egui::Context) {
+        let VmState::WaitingPopup { menu_id, scope_id } = *self.macro_vm.state() else {
+            return;
+        };
+        let Some(menu) = self.macro_vm.resolve_popup_menu(menu_id, scope_id) else {
+            return;
+        };
+
+        let title = if !menu.title.is_empty() {
+            self.macro_vm.expand_label_vars(&menu.title, self)
+        } else if let Some(macro_title) = self.macro_vm.active_macro_title() {
+            self.macro_vm.expand_label_vars(macro_title, self)
+        } else {
+            format!("Menu !{:02}", menu.id)
+        };
+
+        // Pre-format labels and option values outside the egui closure to avoid borrow conflicts
+        struct PopupDisplayRow {
+            idx: usize,
+            left_text: String,
+            right_text: Option<String>,
+            selectable: bool,
+            editing_numeric: bool,
+        }
+
+        let mut rows = Vec::with_capacity(menu.items.len());
         let mut vm = std::mem::take(&mut self.macro_vm);
-        if let Err(err) = vm.run_steps(self, 4000) {
-            self.status_message = format!("マクロ実行エラー: {}", err);
-            vm.abort();
+        for (idx, item) in menu.items.iter().enumerate() {
+            let full_label = vm.format_popup_item_label(item, scope_id, self);
+            let selectable = Self::popup_item_is_selectable(&menu, idx);
+            let (left_text, custom_values) = if let Some((l, r)) = full_label.split_once('\t') {
+                (l.to_string(), Some(r.trim().to_string()))
+            } else {
+                (full_label, None)
+            };
+
+            let mut editing_numeric = false;
+            let right_text = if let PopupItemAction::Option(opt_name) = &item.action {
+                if let Some((ref ed_name, ref ed_buf)) = self.macro_popup_numeric_input {
+                    if ed_name.eq_ignore_ascii_case(opt_name) {
+                        editing_numeric = true;
+                        Some(format!("[{}_]", ed_buf))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    let val = vm.get_var(opt_name, self);
+                    if MacroVm::is_numeric_option(opt_name) {
+                        Some(val.to_string())
+                    } else if let Some(ref pair) = custom_values {
+                        let mut parts = pair.split_whitespace();
+                        let off_lbl = parts.next().unwrap_or("OFF");
+                        let on_lbl = parts.next().unwrap_or("ON");
+                        Some(if val != 0 { on_lbl } else { off_lbl }.to_string())
+                    } else {
+                        Some(if val != 0 { "ON" } else { "OFF" }.to_string())
+                    }
+                })
+            } else {
+                custom_values
+            };
+
+            rows.push(PopupDisplayRow {
+                idx,
+                left_text,
+                right_text,
+                selectable,
+                editing_numeric,
+            });
         }
         self.macro_vm = vm;
-        if self.macro_state.redraw_requests > 0 {
-            self.macro_state.redraw_requests = 0;
-            self.need_scroll_to_cursor = true;
+
+        let font_size = (self.font_size * 0.92).clamp(12.0, 20.0);
+        let min_width = ((menu.width.max(24) as f32) * (font_size * 0.62)).clamp(240.0, 620.0);
+        let mut clicked_idx: Option<usize> = None;
+
+        egui::Window::new(&title)
+            .id(egui::Id::new(("vz_macro_popup", menu_id, scope_id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(min_width)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(STATUS_BG)
+                    .stroke(Stroke::new(1.5_f32, TEXT_CYAN)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for row in &rows {
+                            let is_selected = row.selectable && row.idx == self.macro_popup_selected;
+                            let bg = if is_selected {
+                                FILER_ROW_CURSOR_ACTIVE
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if row.selectable {
+                                TEXT_WHITE
+                            } else {
+                                TEXT_DIM_CYAN
+                            };
+
+                            let resp = egui::Frame::NONE
+                                .fill(bg)
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(min_width - 16.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&row.left_text)
+                                                .font(FontId::monospace(font_size))
+                                                .color(fg),
+                                        );
+                                        if let Some(ref right) = row.right_text {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let val_color = if row.editing_numeric {
+                                                        TEXT_AMBER
+                                                    } else if is_selected {
+                                                        TEXT_WHITE
+                                                    } else {
+                                                        TEXT_CYAN
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(right)
+                                                            .font(FontId::monospace(font_size))
+                                                            .color(val_color),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                })
+                                .response;
+
+                            if row.selectable {
+                                let interact = resp.interact(egui::Sense::click());
+                                if interact.hovered() {
+                                    self.macro_popup_selected = row.idx;
+                                }
+                                if interact.clicked() {
+                                    clicked_idx = Some(row.idx);
+                                }
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.separator();
+                let hint = if self.macro_popup_numeric_input.is_some() {
+                    "数値を入力して Enter で確定 / ESC で取消"
+                } else if menu.display_only {
+                    "Enter / Space / ESC で閉じる"
+                } else {
+                    "↑↓:移動  Enter/頭文字/1-9:実行  ESC:閉じる"
+                };
+                ui.label(
+                    egui::RichText::new(hint)
+                        .font(FontId::monospace((font_size - 2.0).max(10.0)))
+                        .color(TEXT_DIM_CYAN),
+                );
+            });
+
+        if let Some(idx) = clicked_idx {
+            self.macro_popup_selected = idx;
+            self.dispatch_popup_selection(&menu, idx);
+            self.step_macro_vm_once();
         }
     }
 
@@ -8922,6 +9450,8 @@ impl LzEditorApp {
             Key::X => if ctrl { 0x18 } else { b'x' as i16 },
             Key::Y => if ctrl { 0x19 } else { b'y' as i16 },
             Key::Z => if ctrl { 0x1A } else { b'z' as i16 },
+            Key::Backslash => b'\\' as i16,
+            Key::Minus => b'-' as i16,
             _ => 0,
         }
     }
@@ -9068,8 +9598,32 @@ impl EditorBridge for LzEditorApp {
     }
 
     fn execute_command(&mut self, cmd: CommandCode) -> i16 {
-        let buf = &mut self.buffers[self.active_buf].buffer;
-        self.macro_state.execute_buffer_command(buf, cmd)
+        match command_code_to_num(cmd) {
+            63 => {
+                self.switch_buffer_step(1);
+                0
+            }
+            70 => {
+                self.trigger_open();
+                0
+            }
+            72 => {
+                self.new_empty_buffer();
+                0
+            }
+            73 => {
+                self.close_current_buffer();
+                0
+            }
+            75 => {
+                self.trigger_save();
+                0
+            }
+            _ => {
+                let buf = &mut self.buffers[self.active_buf].buffer;
+                self.macro_state.execute_buffer_command(buf, cmd)
+            }
+        }
     }
 
     fn execute_command_with_arg(&mut self, cmd: CommandCode, arg: i16) -> i16 {
@@ -9105,6 +9659,30 @@ impl EditorBridge for LzEditorApp {
         let line = &buf.lines[buf.cursor_line];
         let sb = char_to_byte_idx(line, buf.cursor_col);
         line[sb..].to_string()
+    }
+
+    fn get_show_newline(&self) -> Option<bool> {
+        Some(self.config.show_newline)
+    }
+
+    fn set_show_newline(&mut self, enabled: bool) {
+        self.set_show_newline(enabled);
+    }
+
+    fn get_show_whitespace(&self) -> Option<bool> {
+        Some(self.config.show_whitespace)
+    }
+
+    fn set_show_whitespace(&mut self, enabled: bool) {
+        self.set_show_whitespace(enabled);
+    }
+
+    fn get_read_only(&self) -> Option<bool> {
+        Some(self.read_only)
+    }
+
+    fn set_read_only(&mut self, enabled: bool) {
+        self.read_only = enabled;
     }
 }
 
@@ -9180,6 +9758,8 @@ mod tests {
             macro_state: BufferMacroState::default(),
             read_only: false,
             macro_popup_selected: 0,
+            macro_popup_last_key: None,
+            macro_popup_numeric_input: None,
         }
     }
 
@@ -11839,6 +12419,121 @@ mod tests {
         }
         assert_eq!(quit_msgs, vec![IpcCommand::QuitDaemon]);
         drop(parent_listener);
+    }
+
+    #[test]
+    fn test_vz_macro_key_triggers_and_popup_render_and_selection() {
+        use crate::macro_engine::parser::parse_def_str;
+
+        let def_src = r#"
+* M マクロ
+2 [F01] "【ファイルメニュー】"
+	?. !01
+3 \[F01] "【モードメニュー】"
+	?. !02
+4 \[F02] "【サブメニュー】"
+	?. !03
+5 [ESC]M @M "【マクロメニュー】"
+	?. !99
+15 ^KI "T タブの切替え ($ht)"
+	?. ht=12-ht, &d
+
+* P メニュー
+1	"",24,2 #72 #75
+2	"",30,2,6
+	"C CR の表示",Dc
+	"R 画面の横幅",WE
+3	"",26,2 &15
+	"　$4EMS free/total: $ef/$em"
+
+* M マクロ
+1 [HELP] "ヘルプ"
+	!01
+
+* P メニュー
+1	"スクリーンエディット",18,1
+	"C カーソルの移動",#05
+"#;
+
+        let def = parse_def_str(def_src).expect("parse test DEF");
+        let mut app = make_test_app();
+        app.macro_vm.load_def_file(&def);
+        let ctx = egui::Context::default();
+
+        let press_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let mut input = egui::RawInput::default();
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(input, |c| app.run_frame(c));
+        };
+
+        // 1. F1 -> !01 (File menu), then press 'N' (#72 New buffer)
+        assert_eq!(app.buffers.len(), 1);
+        press_key(&mut app, Key::F1, egui::Modifiers::NONE);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 1, .. }
+        ));
+        // Render one frame with popup open
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+        press_key(&mut app, Key::N, egui::Modifiers::NONE);
+        assert_eq!(app.buffers.len(), 2);
+        assert!(!app.macro_vm.is_active());
+
+        // 2. Shift+F1 -> !02 (Mode menu), press 'C' to toggle Dc (show_newline), then ESC
+        let initial_nl = app.config.show_newline;
+        press_key(&mut app, Key::F1, egui::Modifiers::SHIFT);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 2, .. }
+        ));
+        press_key(&mut app, Key::C, egui::Modifiers::NONE);
+        assert_eq!(app.config.show_newline, !initial_nl);
+        // Mode menu stays open after toggling a boolean option
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 2, .. }
+        ));
+        press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
+
+        // 3. Shift+F2 -> !03 (Sub menu), verify info row is skipped and Enter executes &15 (ht: 8 -> 4)
+        assert_eq!(app.macro_state.tab_width, 8);
+        press_key(&mut app, Key::F2, egui::Modifiers::SHIFT);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 3, .. }
+        ));
+        press_key(&mut app, Key::ArrowDown, egui::Modifiers::NONE);
+        // Only item 0 is selectable (item 1 is the EMS info banner), so selection stays at 0
+        assert_eq!(app.macro_popup_selected, 0);
+        press_key(&mut app, Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.macro_state.tab_width, 4);
+
+        // 4. Esc -> M opens !99 dynamic macro menu
+        press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.prefix, PrefixKey::Escape);
+        press_key(&mut app, Key::M, egui::Modifiers::NONE);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 99, .. }
+        ));
+        press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
+
+        // 5. Alt+M (@M) also opens !99 dynamic macro menu directly
+        press_key(&mut app, Key::M, egui::Modifiers::ALT);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 99, .. }
+        ));
+        press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
     }
 }
 

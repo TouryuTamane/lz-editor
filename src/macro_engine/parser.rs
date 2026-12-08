@@ -308,10 +308,12 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
     let lines = split_numbered_lines(input);
     let mut def_file = DefFile::default();
     let mut current_kind = DefSectionKind::Preamble;
+    let mut current_scope_id: u32 = 0;
     let mut section_lines: Vec<(usize, &str)> = Vec::new();
     let mut in_str_cont = false;
 
     let flush_section = |kind: DefSectionKind,
+                         scope_id: u32,
                          buf: &mut Vec<(usize, &str)>,
                          out: &mut DefFile|
      -> Result<(), ParseError> {
@@ -319,10 +321,16 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
             match kind {
                 DefSectionKind::Macro => {
                     let mut parsed = parse_macro_lines(buf)?;
+                    for m in &mut parsed {
+                        m.scope_id = scope_id;
+                    }
                     out.macros.append(&mut parsed);
                 }
                 DefSectionKind::PopupMenu => {
                     let mut parsed = parse_popup_menu_lines(buf)?;
+                    for menu in &mut parsed {
+                        menu.scope_id = scope_id;
+                    }
                     out.menus.append(&mut parsed);
                 }
                 _ => {}
@@ -341,10 +349,13 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
             };
 
             if let Some(next_kind) = detected {
-                flush_section(current_kind, &mut section_lines, &mut def_file)?;
+                flush_section(current_kind, current_scope_id, &mut section_lines, &mut def_file)?;
                 if next_kind == DefSectionKind::EndOfFile {
                     current_kind = DefSectionKind::EndOfFile;
                     break;
+                }
+                if next_kind == DefSectionKind::Macro {
+                    current_scope_id += 1;
                 }
                 current_kind = next_kind;
                 continue;
@@ -358,7 +369,7 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
     }
 
     if current_kind != DefSectionKind::EndOfFile {
-        flush_section(current_kind, &mut section_lines, &mut def_file)?;
+        flush_section(current_kind, current_scope_id, &mut section_lines, &mut def_file)?;
     }
 
     Ok(def_file)
@@ -653,7 +664,12 @@ fn parse_single_macro_entry(entry: &[(usize, &str)]) -> Result<MacroDef, ParseEr
     let mut parser = MacroParser::new(body_src, &tokens);
     let body = parser.parse_all_stmts()?;
 
-    Ok(MacroDef { id, kind, body })
+    Ok(MacroDef {
+        id,
+        kind,
+        body,
+        scope_id: 0,
+    })
 }
 
 fn is_popup_header_line(line: &str) -> bool {
@@ -847,6 +863,7 @@ fn parse_single_popup_menu(entry: &[(usize, &str)]) -> Result<PopupMenu, ParseEr
         value_width,
         display_only,
         items,
+        scope_id: 0,
     })
 }
 

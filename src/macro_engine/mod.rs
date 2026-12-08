@@ -763,4 +763,271 @@ Ei+
             }
         }
     }
+
+    #[test]
+    fn test_section_scope_id_isolates_duplicate_popup_menu_ids() {
+        use crate::macro_engine::bridge::HeadlessEditor;
+        use crate::macro_engine::vm::{MacroVm, VmState};
+
+        let def_src = r#"
+* M マクロ
+2 [F01] "【ファイルメニュー】"
+	?. !01
+3 \[F01] "【モードメニュー】"
+	?. !02
+4 \[F02] "【サブメニュー】"
+	?. !03
+
+* P メニュー
+1	"",24,2 #70 #75
+2	"",30,2,6
+	"C CR の表示",Dc
+	"R 画面の横幅",WE
+3	"",26,2 #45
+	"　$4EMS free/total: $ef/$em"
+
+; === help.def 連結相当 ===
+* M マクロ
+1 [HELP] "ヘルプ"
+	!01
+
+* P メニュー
+1	"スクリーンエディット",18,2
+	"C カーソルの移動",!11
+	"R スクロール",!12
+2	"テキストウィンドウ",18,1
+	"C カーソルの移動",!19
+3	"コマンドライン",18,1
+	"C カーソルの移動",!19
+11	"カーソル移動詳細",30,1,-1 #05
+"#;
+
+        let def = parse_def_str(def_src).expect("parse multi-section DEF");
+        let main_m = def.find_global_macro(2).unwrap();
+        let help_m = def.find_global_macro(1).unwrap();
+        assert_ne!(
+            main_m.scope_id, help_m.scope_id,
+            "separate * M sections must receive distinct scope_ids"
+        );
+
+        let mut vm = MacroVm::new();
+        vm.load_def_file(&def);
+        let mut ed = HeadlessEditor::new();
+
+        // Main macro [F01] -> !01 must resolve to file menu (#70, #75), NOT help.def's "スクリーンエディット"
+        assert!(vm.launch_macro_by_key("[F01]", 0));
+        let st = vm.run_steps(&mut ed, 100).unwrap();
+        let VmState::WaitingPopup { menu_id, scope_id } = st else {
+            panic!("expected WaitingPopup for !01, got {st:?}");
+        };
+        assert_eq!(menu_id, 1);
+        let file_menu = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(file_menu.title, "");
+        assert_eq!(file_menu.items.len(), 2);
+        assert_eq!(
+            file_menu.items[0].action,
+            PopupItemAction::Command(CommandCode::Num(70))
+        );
+        assert_eq!(
+            vm.find_menu(1).unwrap().items[0].action,
+            PopupItemAction::Command(CommandCode::Num(70))
+        );
+        vm.abort();
+
+        // Main macro \[F01] -> !02 must resolve to mode menu (Dc, WE), NOT "テキストウィンドウ"
+        assert!(vm.launch_macro_by_key("\\[F01]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for !02");
+        };
+        let mode_menu = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(
+            mode_menu.items[0].action,
+            PopupItemAction::Option("Dc".to_string())
+        );
+        vm.abort();
+
+        // Help macro [HELP] -> !01 must resolve to help.def's "スクリーンエディット"
+        assert!(vm.launch_macro_by_key("[HELP]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for help !01");
+        };
+        let help_menu = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(help_menu.title, "スクリーンエディット");
+        assert_eq!(help_menu.items[0].action, PopupItemAction::SubMenu(11));
+    }
+
+    #[test]
+    fn test_popup_dynamic_macro_menu_99_and_action_dispatch() {
+        use crate::macro_engine::bridge::HeadlessEditor;
+        use crate::macro_engine::vm::{MacroVm, PopupSelectOutcome, VmState};
+
+        let def_src = r#"
+* M マクロ
+2 [F01] "【ファイルメニュー】"
+	?. !01
+3 \[F01] "【モードメニュー】"
+	?. !02
+5 [ESC]M @M "【マクロメニュー】"
+	?. !99
+15 ^KI "T タブの切替え ($ht)"
+	?. ht=12-ht, &d
+
+* P メニュー
+1	"",24,2 #70 &15
+2	"",30,3,6
+	"A オートインデント",Ei
+	"R 画面の横幅",WE
+	"S サブへ",!10
+10	"ネスト先",20,1
+	"項目A"
+"#;
+
+        let def = parse_def_str(def_src).unwrap();
+        let mut vm = MacroVm::new();
+        vm.load_def_file(&def);
+        let mut ed = HeadlessEditor::new();
+
+        // 1. Dynamic !99 menu lists all titled global macros
+        assert!(vm.launch_macro_by_key("[ESC]M", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for !99");
+        };
+        assert_eq!(menu_id, 99);
+        let dyn_menu = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(dyn_menu.title, "【マクロメニュー】");
+        assert_eq!(dyn_menu.items.len(), 4);
+        assert_eq!(dyn_menu.items[3].action, PopupItemAction::Macro(15));
+
+        // Selecting &15 from !99 executes macro 15 (toggling ht: 8 -> 4)
+        assert_eq!(ed.state.tab_width, 8);
+        let out = vm.select_popup_item(&dyn_menu, 3, &mut ed);
+        assert_eq!(out, PopupSelectOutcome::Closed);
+        vm.run_steps(&mut ed, 100).unwrap();
+        assert_eq!(ed.state.tab_width, 4);
+
+        // 2. Shorthand labels (#70 and &15 with $ht expansion)
+        assert!(vm.launch_macro_by_key("[F01]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for !01");
+        };
+        let m1 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(
+            vm.format_popup_item_label(&m1.items[0], scope_id, &ed),
+            "O ファイルのオープン"
+        );
+        assert_eq!(
+            vm.format_popup_item_label(&m1.items[1], scope_id, &ed),
+            "T タブの切替え (4)"
+        );
+        vm.abort();
+
+        // 3. Option toggle (Ei), numeric option prompt (WE), and SubMenu (!10)
+        assert!(vm.launch_macro_by_key("\\[F01]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for !02");
+        };
+        let m2 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert!(ed.state.auto_indent);
+        assert_eq!(
+            vm.select_popup_item(&m2, 0, &mut ed),
+            PopupSelectOutcome::ToggledOption {
+                name: "Ei".to_string(),
+                new_value: 0,
+            }
+        );
+        assert!(!ed.state.auto_indent);
+        assert!(matches!(
+            vm.select_popup_item(&m2, 1, &mut ed),
+            PopupSelectOutcome::RequestNumericInput { ref name, .. } if name == "WE"
+        ));
+        assert_eq!(
+            vm.select_popup_item(&m2, 2, &mut ed),
+            PopupSelectOutcome::SubMenu { menu_id: 10 }
+        );
+        assert!(matches!(
+            vm.state(),
+            VmState::WaitingPopup { menu_id: 10, .. }
+        ));
+    }
+
+    #[test]
+    fn test_local_vz157_vz_def_popup_scopes_and_menus_01_02_03_99() {
+        use crate::macro_engine::bridge::HeadlessEditor;
+        use crate::macro_engine::vm::{MacroVm, VmState};
+
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let vz_def = PathBuf::from(home).join("projects/vzeditor/VZ157/VZ.DEF");
+        if !vz_def.is_file() {
+            return;
+        }
+
+        let parsed = parse_def_file(&vz_def).expect("parse VZ.DEF");
+        let mut vm = MacroVm::new();
+        vm.load_def_file(&parsed);
+        let mut ed = HeadlessEditor::new();
+
+        // [F01] -> !01 (File menu: 14 items starting with #70)
+        assert!(vm.launch_macro_by_key("[F01]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for VZ.DEF !01");
+        };
+        let m01 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(m01.items.len(), 14);
+        assert_eq!(
+            m01.items[0].action,
+            PopupItemAction::Command(CommandCode::Num(70))
+        );
+        assert_eq!(
+            vm.format_popup_item_label(&m01.items[0], scope_id, &ed),
+            "O ファイルのオープン"
+        );
+        vm.abort();
+
+        // \[F01] -> !02 (Mode menu: 15 items starting with Dc)
+        assert!(vm.launch_macro_by_key("\\[F01]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for VZ.DEF !02");
+        };
+        let m02 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(m02.items.len(), 15);
+        assert_eq!(m02.items[0].action, PopupItemAction::Option("Dc".to_string()));
+        vm.abort();
+
+        // \[F02] -> !03 (Sub menu: 10 items starting with #45 and ending with EMS info line)
+        assert!(vm.launch_macro_by_key("\\[F02]", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for VZ.DEF !03");
+        };
+        let m03 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert_eq!(m03.items.len(), 10);
+        assert_eq!(
+            m03.items[0].action,
+            PopupItemAction::Command(CommandCode::Num(45))
+        );
+        assert!(vm
+            .format_popup_item_label(&m03.items[9], scope_id, &ed)
+            .contains("EMS free/total: 0/0"));
+        vm.abort();
+
+        // [ESC]M / @M -> !99 (Dynamic macro menu)
+        assert!(vm.launch_macro_by_key("@M", 0));
+        let VmState::WaitingPopup { menu_id, scope_id } = vm.run_steps(&mut ed, 100).unwrap()
+        else {
+            panic!("expected WaitingPopup for VZ.DEF !99");
+        };
+        assert_eq!(menu_id, 99);
+        let m99 = vm.resolve_popup_menu(menu_id, scope_id).unwrap();
+        assert!(m99.items.len() >= 25);
+        vm.abort();
+    }
 }
