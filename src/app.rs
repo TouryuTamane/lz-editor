@@ -23,6 +23,7 @@ use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
 use crate::session::{SavedBufferState, SessionSnapshot};
+#[cfg(test)]
 use crate::tray::TrayCommand;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Pos2, Rect, Sense, Stroke,
@@ -443,6 +444,7 @@ pub struct LzEditorApp {
     // VZ-compatible macro VM & per-session buffer bridge state
     macro_vm: MacroVm,
     macro_state: BufferMacroState,
+    #[allow(dead_code)]
     read_only: bool,
     macro_popup_selected: usize,
 }
@@ -1059,6 +1061,7 @@ impl LzEditorApp {
         self.need_scroll_to_cursor = true;
     }
 
+    #[allow(dead_code)]
     fn move_cursor_page_down(&mut self) {
         self.move_cursor_page_down_ex(false);
     }
@@ -3970,8 +3973,6 @@ impl LzEditorApp {
                                             }
                                             let label_color = if !*enabled {
                                                 MENU_TEXT_DISABLED
-                                            } else if is_selected {
-                                                TEXT_WHITE
                                             } else {
                                                 TEXT_WHITE
                                             };
@@ -6211,8 +6212,9 @@ impl LzEditorApp {
 
                 if editor_rect.intersects(cursor_rect) && self.inline_prompt.is_none() {
                     let t = ctx.input(|i| i.time);
-                    let blink_on =
-                        search_focused || !self.ime_preedit.is_empty() || ((t * 1.8) as u64 % 2 == 0);
+                    let blink_on = search_focused
+                        || !self.ime_preedit.is_empty()
+                        || ((t * 1.8) as u64).is_multiple_of(2);
                     if blink_on {
                         if !search_focused {
                             editor_painter.rect_filled(cursor_rect, CornerRadius::ZERO, CURSOR_FILL);
@@ -7878,7 +7880,7 @@ impl LzEditorApp {
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.button(format!("実行 (Enter / Y)")).clicked()
+                            if ui.button("実行 (Enter / Y)").clicked()
                                 || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Y))
                             {
                                 do_exec = true;
@@ -8854,7 +8856,7 @@ impl LzEditorApp {
             }
         }
 
-        let mut vm = std::mem::replace(&mut self.macro_vm, MacroVm::new());
+        let mut vm = std::mem::take(&mut self.macro_vm);
         if let Err(err) = vm.run_steps(self, 4000) {
             self.status_message = format!("マクロ実行エラー: {}", err);
             vm.abort();
@@ -10449,7 +10451,7 @@ mod tests {
         let out_row0 = render_once(&mut app, vec![]);
         let wrap_cols = app.last_wrap_cols;
         assert!(
-            wrap_cols >= 4 && wrap_cols < 30,
+            (4..30).contains(&wrap_cols),
             "expected narrow wrap_cols, got {wrap_cols}"
         );
         assert!(

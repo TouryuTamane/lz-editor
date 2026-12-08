@@ -10,7 +10,7 @@ pub enum TrayCommand {
 /// Convert RGBA pixels (from `crate::icon::build_app_icon`) to ARGB32 network byte order
 /// required by the freedesktop StatusNotifierItem (`ksni::Icon`) specification.
 pub fn rgba_to_argb(mut rgba: Vec<u8>) -> Vec<u8> {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     rgba

@@ -1905,3 +1905,58 @@ impl<'a> MacroParser<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_branch_switch_space_before_brace_does_not_form_loop() {
+        // Regression test for GAME.DEF pattern:
+        // In `>?{ ... }`, `(dd+) { ... }` has whitespace between `)` and `{`, so `{ ... }`
+        // must be parsed as the NEXT switch case rather than swallowed as a loop body of `(dd+)`.
+        let src = "(r)>?{ (xx+) (xx--) (dd+) { (a=1) (b=2) } }";
+        let stmts = parse_macro_stmts(src).expect("branch switch should parse cleanly");
+        assert_eq!(stmts.len(), 1);
+
+        match &stmts[0] {
+            Stmt::BranchSwitch { expr, cases } => {
+                assert_eq!(*expr, Expr::Variable("r".to_string()));
+                assert_eq!(
+                    cases.len(),
+                    4,
+                    "expected 4 distinct switch cases, got {:?}",
+                    cases
+                );
+                assert!(
+                    matches!(cases[2].as_slice(), [Stmt::EvalExpr(_)]),
+                    "case 2 should be standalone EvalExpr `(dd+)`, not Stmt::Loop: {:?}",
+                    cases[2]
+                );
+                assert_eq!(
+                    cases[3].len(),
+                    2,
+                    "case 3 should be the trailing `{{ (a=1) (b=2) }}` block: {:?}",
+                    cases[3]
+                );
+            }
+            other => panic!("expected Stmt::BranchSwitch, got {:?}", other),
+        }
+
+        // At statement level as well, whitespace between `)` and `{` yields EvalExpr + Block
+        let spaced = parse_macro_stmts("(dd+) { (a=1) }").expect("spaced expr + block");
+        assert_eq!(spaced.len(), 2);
+        assert!(matches!(spaced[0], Stmt::EvalExpr(_)));
+        assert!(matches!(spaced[1], Stmt::Block(_)));
+
+        // Contrast: adjacent `){` MUST still parse as `Stmt::Loop`
+        let adjacent = parse_macro_stmts("(n){ '■' }").expect("adjacent loop");
+        assert_eq!(
+            adjacent,
+            vec![Stmt::Loop {
+                count: Expr::Variable("n".to_string()),
+                body: vec![Stmt::InsertChar('■')],
+            }]
+        );
+    }
+}

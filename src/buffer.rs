@@ -819,8 +819,7 @@ impl TextBuffer {
         if self.rect_selection {
             let (start_row, end_row, min_col, max_col) = self.rect_selection_bounds()?;
             let mut parts = Vec::with_capacity(end_row - start_row + 1);
-            for row in start_row..=end_row {
-                let line = &self.lines[row];
+            for line in &self.lines[start_row..=end_row] {
                 if let Some((sb, eb)) = visual_col_range_to_byte_span(line, min_col, max_col) {
                     parts.push(&line[sb..eb]);
                 } else {
@@ -871,6 +870,7 @@ impl TextBuffer {
     }
 
     /// Select the contiguous word / character-class run at `(line, col)` (for double-click).
+    #[allow(dead_code)]
     pub fn select_word_at(&mut self, line: usize, col: usize) {
         self.preferred_visual_col = None;
         self.rect_selection = false;
@@ -909,12 +909,10 @@ impl TextBuffer {
                 return false;
             };
             let mut changed = false;
-            for row in start_row..=end_row {
-                if let Some((sb, eb)) =
-                    visual_col_range_to_byte_span(&self.lines[row], min_col, max_col)
-                {
+            for line in &mut self.lines[start_row..=end_row] {
+                if let Some((sb, eb)) = visual_col_range_to_byte_span(line, min_col, max_col) {
                     if sb < eb {
-                        self.lines[row].replace_range(sb..eb, "");
+                        line.replace_range(sb..eb, "");
                         changed = true;
                     }
                 }
@@ -1600,5 +1598,76 @@ mod tests {
         assert_eq!(buf.lines[2], "");
         assert!(buf.undo());
         assert_eq!(buf.lines, original);
+    }
+
+    #[test]
+    fn test_east_asian_ambiguous_width_and_mixed_overwrite_alignment() {
+        use crate::macro_engine::bridge::BufferMacroState;
+
+        // 1. East Asian Ambiguous characters (blocks, stars, box-drawing) must have width 2
+        for ch in [
+            '□', '■', '☆', '★', '━', '┃', '┏', '┓', '┗', '┛', '─', '│', '┌', '┐', '└', '┘',
+        ] {
+            assert_eq!(
+                char_display_width(ch),
+                2,
+                "East Asian Ambiguous char '{}' (U+{:04X}) must have CJK display width 2",
+                ch,
+                ch as u32
+            );
+        }
+        // Standard half-width, tab, and CJK full-width checks
+        assert_eq!(char_display_width(' '), 1);
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width('\t'), 4);
+        assert_eq!(char_display_width('あ'), 2);
+        assert_eq!(char_display_width('漢'), 2);
+
+        // 2. Mixed full-width / East Asian Ambiguous / half-width line column positions
+        //    "  ┃■□  ┃" => cols: ' '(0), ' '(1), '┃'(2..4), '■'(4..6), '□'(6..8), ' '(8), ' '(9), '┃'(10..12)
+        let mut buf = TextBuffer::new();
+        buf.lines = vec!["  ┃■□  ┃".to_string()];
+        let expected_vcols = [0usize, 1, 2, 4, 6, 8, 9, 10, 12];
+        for (char_idx, &expected_vcol) in expected_vcols.iter().enumerate() {
+            assert_eq!(
+                buf.visual_col_at(0, char_idx),
+                expected_vcol,
+                "visual_col_at mismatch at char_idx {}",
+                char_idx
+            );
+        }
+
+        // 3. Overwrite mode (mi = 1) must preserve exact display-column alignment across mixed widths
+        let mut macro_state = BufferMacroState {
+            insert_mode: 1,
+            ..BufferMacroState::default()
+        };
+
+        // 3a. Overwrite full-width '■' at vcol 4 with two half-width spaces "  "
+        macro_state.locate_x(&mut buf, 4);
+        assert_eq!(buf.visual_col_at(0, buf.cursor_col), 4);
+        macro_state.output_str(&mut buf, "  ");
+        assert_eq!(buf.lines[0], "  ┃  □  ┃");
+        // Right border '┃' must remain at vcol 10, total width 12
+        let right_border_idx = buf.lines[0].chars().count() - 1;
+        assert_eq!(buf.visual_col_at(0, right_border_idx), 10);
+        assert_eq!(buf.visual_col_at(0, right_border_idx + 1), 12);
+
+        // 3b. Overwrite the two half-width spaces at vcol 4 back with '■' (width 2)
+        macro_state.locate_x(&mut buf, 4);
+        macro_state.output_char(&mut buf, '■');
+        assert_eq!(buf.lines[0], "  ┃■□  ┃");
+        let right_border_idx = buf.lines[0].chars().count() - 1;
+        assert_eq!(buf.visual_col_at(0, right_border_idx), 10);
+        assert_eq!(buf.visual_col_at(0, right_border_idx + 1), 12);
+
+        // 3c. Overwrite full-width '■' at vcol 4 with a single half-width 'A' (pads trailing space)
+        macro_state.locate_x(&mut buf, 4);
+        macro_state.output_char(&mut buf, 'A');
+        assert_eq!(buf.lines[0], "  ┃A □  ┃");
+        assert_eq!(buf.visual_col_at(0, buf.cursor_col), 5);
+        let right_border_idx = buf.lines[0].chars().count() - 1;
+        assert_eq!(buf.visual_col_at(0, right_border_idx), 10);
+        assert_eq!(buf.visual_col_at(0, right_border_idx + 1), 12);
     }
 }

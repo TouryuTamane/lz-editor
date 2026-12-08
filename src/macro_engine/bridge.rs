@@ -377,11 +377,6 @@ impl BufferMacroState {
     /// Output a string at the cursor respecting `insert_mode`.
     pub fn output_str(&mut self, buf: &mut TextBuffer, text: &str) {
         if self.insert_mode == 0 {
-            for part_idx in 0.. {
-                // Handle newlines with auto-indent awareness if needed
-                let _ = part_idx;
-                break;
-            }
             buf.insert_text(text);
             self.ensure_cursor_in_viewport(buf);
         } else {

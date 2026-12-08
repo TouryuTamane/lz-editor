@@ -77,6 +77,8 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Press `Ctrl+Q` → `P` (or `ファイル` → `印刷...`) to choose between **Source Code Print** (clean white-background monospace `<pre>` with toggleable line numbers) and **Markdown Formatted Print** (headings, lists, tasks, tables, quotes, and code blocks with `@media print` CSS). Generates `/tmp/lz-print-<timestamp>.html` and opens it via `xdg-open`, automatically invoking the OS print dialog via `window.print()` with zero binary bloat.
 - **Single-Instance Unix Socket IPC & TSR Resident Mode (`-z` / `--toggle`) / 2重起動防止＆TSR常駐モード (v0.5.0)**  
   Uses a per-user Unix domain socket (`$XDG_RUNTIME_DIR/lz-editor.sock` or `/tmp/lz-editor-$USER.sock`) to prevent duplicate instances—subsequent launches forward `OPEN <path>`, `SHOW`, or `TOGGLE` to the running process and exit immediately. Launch hidden in the background with `lz -z` (`--daemon`), toggle visibility anytime with `lz --toggle`, or enable **常駐モード（TSRモード）** in Settings (`config.toml`). When resident mode is ON, the window title displays `[常駐]`, `^Q` → `Q` and the window `×` button hide the window while keeping buffers in memory, and only `^Q` → `X` fully exits (with unsaved confirmation).
+- **VZ-Compatible Macro Engine (`MacroVm` / `EditorBridge`) & Unmodified `GAME.DEF` Support / VZ 互換マクロエンジン＆本家 `GAME.DEF` 無改造動作 (v0.6.0-dev)**  
+  Clean-room VZ macro lexer, AST, recursive-descent parser, and non-blocking coroutine virtual machine (`MacroVm`) connected to the editor via `EditorBridge`. Automatically decodes Shift-JIS (CP932 + PC-98 box-drawing) and UTF-8 `.DEF` files, and supports 16-bit signed arithmetic, system variables & save stack (`mr[`/`du]`), control flow (`?`/`??`/`?.`, loops, `>?{}`/`>!{}` switches, `&nn`/`&q` subroutines, `>>`/`>+n`/`>^` jumps), pop-up menus (`!nn`), non-blocking timers/key input (`&w`/`&k`), `&m` printf messages, and DOS time shim (`&i($21)`). Runs authentic unmodified VZ `.DEF` macros—including the classic **`GAME.DEF` (Tetris)**—with CJK display-width (`width_cjk`) alignment for `■`/`□`/box-drawing characters.
 
 ---
 
@@ -141,10 +143,21 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | Option / オプション | Action (EN) | 機能 (JA) |
 | :--- | :--- | :--- |
 | `lz [FILE...]` | Launch and open file(s); forwards `OPEN` + `SHOW` to existing instance if already running | ファイルを指定して起動（すでに起動中なら既存プロセスへ渡して表示） |
+| `lz -d <FILE.def>` / `--def <FILE.def>` / `lz <FILE.def>` | Load VZ `.DEF` macro & pop-up menu definition file(s) (Shift-JIS / UTF-8 auto-detected) | VZ `.DEF` マクロ・ポップアップメニュー定義ファイルを読み込み（Shift-JIS / UTF-8 自動判別） |
+| `lz +<Macro>` / `lz +<num>` | Auto-launch a loaded macro by title or macro number on startup (e.g. `+Game`, `+1`) | 起動時に指定したマクロ名またはマクロ番号を自動実行（例：`+Game` / `+1`） |
+| `lz -r` / `lz --read-only` | Launch in read-only mode (ideal for running macros such as `GAME.DEF`) | 読み取り専用モードで起動（`GAME.DEF` 等のマクロ実行時に便利） |
 | `lz -z` / `lz --daemon` | Start hidden in background TSR resident mode (classic VZ `-z` switch) | ウィンドウ非表示のままバックグラウンド常駐（TSR）待機で起動 |
 | `lz --toggle` | Toggle window visibility if running, or launch visibly if not running | 起動中ならウィンドウの表示／非表示を切替、未起動なら通常表示で起動 |
 | `lz -h` / `lz --help` | Print CLI usage and exit | コマンドラインオプションのヘルプを表示 |
 | `lz -V` / `lz --version` | Print version information and exit | バージョン情報を表示 |
+
+```bash
+# Example: Run unmodified classic VZ GAME.DEF (Tetris) directly from CLI
+# 例：本家 VZ の GAME.DEF（テトリス）を無改造のまま CLI から起動
+lz -r -d /path/to/GAME.DEF +Game
+# Or by macro number / またはマクロ番号で指定
+lz -r /path/to/GAME.DEF +1
+```
 
 ---
 
@@ -253,6 +266,11 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.5.0**: Lightweight HTML print (`^Q P` with Source Code & Markdown formatted modes via `xdg-open` + `window.print()`), Unix domain socket single-instance IPC, TSR resident mode (`config.toml` & Settings checkbox, `[常駐]` title, `^Q Q` / `×` hide-to-background, `^Q X` full quit), and CLI switches (`-z`/`--daemon`, `--toggle`)
 - [x] **v0.5.1**: Wayland/GNOME TSR resident-mode startup hide and close-guard improvements
 - [x] **v0.5.2**: Pure-Rust `ksni` Linux system tray icon & menu (`Toggle` / `New Buffer` / `Exit`), headless parent daemon + `--gui-child` subprocess separation with atomic session handoff for reliable foreground re-mapping on Wayland/GNOME, and immediate D-Bus tray cleanup on full exit
+
+### In Progress / 開発中（v0.6.0-dev）
+
+- [x] **VZ 互換マクロエンジン Phase 1（字句解析・AST・パーサー）** — Clean-room `.DEF` Shift-JIS (CP932 + PC-98 box-drawing) / UTF-8 decoder, lexer, AST, and recursive-descent parser for `* M` macro and `* P` pop-up menu sections
+- [x] **VZ 互換マクロエンジン Phase 2（`MacroVm` / `EditorBridge` / CLI 起動）** — Non-blocking coroutine VM (`MacroVm`), decoupled `EditorBridge` (`BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
 
 ### Planned / 今後の予定
 
