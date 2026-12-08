@@ -176,14 +176,18 @@ pub enum Stmt {
     PopupMenu(u8),
     /// Subroutine call to macro number `nn` (`&nn`).
     Call(u8),
-    /// Relative subroutine call (`&+n`, `&-n`, or `&>` which equals `+1`).
+    /// Relative subroutine call (`&+n` or `&-n`, relative to current macro number).
     CallRelative(i8),
+    /// Subroutine call to the next sequential macro definition (`&>`).
+    CallNext,
     /// Subroutine call to the last loaded global macro (`&*`).
     CallLast,
     /// Unconditional jump to macro number `nn` (`>nn`).
     JumpMacro(u8),
-    /// Relative macro jump (`>+n`, `>-n`, or `>>` which equals `+1`).
+    /// Relative macro jump (`>+n` or `>-n`, relative to current macro number).
     JumpRelative(i8),
+    /// Unconditional jump to the next sequential macro definition (`>>`).
+    JumpNext,
     /// Jump to a local label within the current macro (`>A`..`>Z`).
     JumpLabel(char),
     /// Jump to the top (beginning) of the currently executing macro (`>^`).

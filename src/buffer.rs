@@ -37,7 +37,7 @@ pub fn char_display_width(c: char) -> usize {
     if c == '\t' {
         4
     } else {
-        c.width().unwrap_or(1).max(1)
+        c.width_cjk().unwrap_or(1).max(1)
     }
 }
 
@@ -227,7 +227,14 @@ impl TextBuffer {
     }
 
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let raw = fs::read_to_string(path)?;
+        let raw_bytes = fs::read(path)?;
+        let stripped = raw_bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&raw_bytes);
+        let (raw, encoding) = match std::str::from_utf8(stripped) {
+            Ok(s) => (s.to_string(), "UTF-8"),
+            Err(_) => (crate::macro_engine::decode_def_bytes(&raw_bytes), "Shift_JIS"),
+        };
         let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<String> = normalized.split('\n').map(String::from).collect();
@@ -246,7 +253,7 @@ impl TextBuffer {
             file_path: Some(path.to_path_buf()),
             dirty: false,
             revision: 1,
-            encoding: "UTF-8",
+            encoding,
             line_ending,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),

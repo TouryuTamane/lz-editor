@@ -44,6 +44,13 @@ fn main() -> eframe::Result<()> {
         return run_gui_child_process(cli);
     }
 
+    // Standalone macro / read-only invocation (`lz -r +Game game.def` or `-d ...`):
+    // launch directly in an isolated window without merging into an existing TSR daemon session.
+    if cli.has_standalone_macro_or_ro_opts() && !cli.daemon && !cli.toggle {
+        let config = AppConfig::load();
+        return run_gui_window(cli, config, None, GuiChildOptions::default());
+    }
+
     // Single-instance check via Unix domain socket
     let socket_path = ipc::default_socket_path();
     let cwd = std::env::current_dir().ok();
@@ -80,6 +87,7 @@ fn run_gui_child_process(cli: CliArgs) -> eframe::Result<()> {
         session_file: cli.session_file.clone(),
         open_new_buffer: cli.new_buffer,
         confirm_quit: cli.confirm_quit,
+        ..Default::default()
     };
     run_gui_window(cli, config, bound_child_ipc, child_opts)
 }
@@ -88,11 +96,19 @@ fn run_gui_window(
     cli: CliArgs,
     config: AppConfig,
     bound_ipc: Option<BoundIpcListener>,
-    child_opts: GuiChildOptions,
+    mut child_opts: GuiChildOptions,
 ) -> eframe::Result<()> {
     // Optional X11 / XWayland fallback for Wayland compositors
     if cli.x11 {
         std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+
+    child_opts.read_only |= cli.read_only;
+    if !cli.def_files.is_empty() {
+        child_opts.def_files = cli.def_files;
+    }
+    if cli.startup_macro.is_some() {
+        child_opts.startup_macro = cli.startup_macro;
     }
 
     let (font_defs, _loaded_font) = fonts::build_japanese_fonts();

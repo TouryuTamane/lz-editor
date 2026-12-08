@@ -9,8 +9,10 @@
 #![allow(dead_code, unused_imports)]
 
 pub mod ast;
+pub mod bridge;
 pub mod parser;
 pub mod token;
+pub mod vm;
 
 pub use ast::{
     AssignOp, AssignTarget, BinaryOp, CommandCode, DefFile, Expr, MacroDef, MacroKind,
@@ -331,7 +333,7 @@ mod tests {
                     vec![Stmt::JumpMacro(20)],
                     vec![Stmt::JumpRelative(1)],
                     vec![Stmt::JumpRelative(-2)],
-                    vec![Stmt::JumpRelative(1)],
+                    vec![Stmt::JumpNext],
                     vec![Stmt::JumpTop],
                     vec![Stmt::JumpLabel('A')],
                     vec![
@@ -497,7 +499,7 @@ Ei+
                 },
                 Stmt::CallRelative(1),
                 Stmt::CallRelative(-2),
-                Stmt::CallRelative(1),
+                Stmt::CallNext,
                 Stmt::CallLast,
             ]
         );

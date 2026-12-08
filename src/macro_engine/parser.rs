@@ -1128,9 +1128,9 @@ impl<'a> MacroParser<'a> {
             }
             TokenKind::Amp => self.parse_amp_stmt(),
             TokenKind::GtGt => {
-                // Statement-level `>>` jumps to the next sequential macro (`>+1` equivalent)
+                // Statement-level `>>` jumps to the next sequential macro in definition order
                 self.advance();
-                Ok(Stmt::JumpRelative(1))
+                Ok(Stmt::JumpNext)
             }
             TokenKind::Gt => self.parse_jump_stmt(),
             TokenKind::LBrace => Ok(Stmt::Block(self.parse_brace_block()?)),
@@ -1182,10 +1182,10 @@ impl<'a> MacroParser<'a> {
                 self.advance();
                 Ok(Stmt::Call(id as u8))
             }
-            // Call next macro: `&>`
+            // Call next sequential macro: `&>`
             TokenKind::Gt => {
                 self.advance();
-                Ok(Stmt::CallRelative(1))
+                Ok(Stmt::CallNext)
             }
             // Call last loaded global macro: `&*`
             TokenKind::Star => {
@@ -1330,6 +1330,7 @@ impl<'a> MacroParser<'a> {
     fn parse_paren_control_or_expr_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.expect(&TokenKind::LParen, "at '('")?;
         let expr = self.parse_expr()?;
+        let rparen_tok = self.peek().clone();
         self.expect(&TokenKind::RParen, "closing '(expr)'")?;
 
         match &self.peek().kind {
@@ -1357,7 +1358,7 @@ impl<'a> MacroParser<'a> {
                     else_branch,
                 })
             }
-            TokenKind::LBrace => {
+            TokenKind::LBrace if rparen_tok.is_adjacent_to(self.peek()) => {
                 let body = self.parse_brace_block()?;
                 Ok(Stmt::Loop { count: expr, body })
             }

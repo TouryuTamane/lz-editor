@@ -15,6 +15,10 @@ use crate::filer::{
     ActivePane, FileEntry, FilerState,
 };
 use crate::ipc::{self, BoundIpcListener, IpcCommand, IpcHandle};
+use crate::macro_engine::ast::CommandCode;
+use crate::macro_engine::bridge::{BufferMacroState, EditorBridge};
+use crate::macro_engine::parser::parse_def_file;
+use crate::macro_engine::vm::{MacroVm, VmState};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
 use crate::print::{print_buffer, PrintMode};
 use crate::search::{FindOutcome, SearchFocus, SearchState};
@@ -435,6 +439,12 @@ pub struct LzEditorApp {
     child_exited_quit_daemon: bool,
     raise_frames: u8,
     raise_level_active: bool,
+
+    // VZ-compatible macro VM & per-session buffer bridge state
+    macro_vm: MacroVm,
+    macro_state: BufferMacroState,
+    read_only: bool,
+    macro_popup_selected: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -444,6 +454,9 @@ pub struct GuiChildOptions {
     pub session_file: Option<PathBuf>,
     pub open_new_buffer: bool,
     pub confirm_quit: bool,
+    pub read_only: bool,
+    pub def_files: Vec<PathBuf>,
+    pub startup_macro: Option<String>,
 }
 
 const RAISE_PULSE_FRAMES: u8 = 3;
@@ -535,6 +548,10 @@ impl LzEditorApp {
             child_exited_quit_daemon: false,
             raise_frames: 0,
             raise_level_active: false,
+            macro_vm: MacroVm::new(),
+            macro_state: BufferMacroState::default(),
+            read_only: child_opts.read_only,
+            macro_popup_selected: 0,
         };
 
         let mut restored_session = false;
@@ -580,6 +597,36 @@ impl LzEditorApp {
 
         if child_opts.confirm_quit {
             app.request_force_quit(&cc.egui_ctx);
+        }
+
+        app.macro_state.window_cols = initial_cols.max(20);
+        app.macro_state.window_rows = initial_rows.max(5);
+
+        let mut loaded_any_def = false;
+        for def_path in &child_opts.def_files {
+            match parse_def_file(def_path) {
+                Ok(def) => {
+                    app.macro_vm.load_def_file(&def);
+                    loaded_any_def = true;
+                }
+                Err(err) => {
+                    app.status_message = format!("DEF読込エラー ({}): {}", def_path.display(), err);
+                }
+            }
+        }
+        if !loaded_any_def {
+            let default_def = PathBuf::from("VZ.DEF");
+            if default_def.exists() {
+                if let Ok(def) = parse_def_file(&default_def) {
+                    app.macro_vm.load_def_file(&def);
+                }
+            }
+        }
+
+        if let Some(ref sel) = child_opts.startup_macro {
+            if !app.macro_vm.launch_macro_by_selector(sel, 0) {
+                app.status_message = format!("起動マクロが見つかりません: {}", sel);
+            }
         }
 
         app
@@ -8679,7 +8726,11 @@ impl LzEditorApp {
         // Pin keyboard focus to the editor before processing keys so egui's Tab / Arrow focus
         // navigation is locked out while editing.
         self.sync_editor_focus_lock(ctx);
-        self.handle_events(ctx);
+        if self.macro_vm.is_active() {
+            self.pump_macro_keys_and_step(ctx);
+        } else {
+            self.handle_events(ctx);
+        }
 
         self.render_menu_bar(ctx);
         self.render_status_bar(ctx);
@@ -8712,13 +8763,346 @@ impl LzEditorApp {
         self.sync_window_theme(ctx);
         self.sync_window_title(ctx);
 
-        if self.raise_frames > 0 || self.raise_level_active {
+        if self.macro_vm.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+        } else if self.raise_frames > 0 || self.raise_level_active {
             ctx.request_repaint();
         } else if self.pending_dialog.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if !self.window_visible || self.ipc_handle.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+    }
+}
+
+impl LzEditorApp {
+    fn pump_macro_keys_and_step(&mut self, ctx: &egui::Context) {
+        self.macro_state.window_cols = self.last_wrap_cols.max(20);
+        self.macro_state.window_rows = self.last_visible_lines.max(5);
+
+        let mut polled_keys: Vec<i16> = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| match ev {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let code = Self::egui_key_to_vz_code(*key, *modifiers);
+                    if code != 0 {
+                        polled_keys.push(code);
+                    }
+                    false
+                }
+                Event::Text(text) => {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            let c = crate::macro_engine::bridge::char_to_vz_code(ch);
+                            if c != 0 && polled_keys.last().copied() != Some(c) {
+                                polled_keys.push(c);
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            });
+        });
+
+        for code in polled_keys {
+            self.macro_state.key_queue.push_back(code);
+        }
+
+        // Handle active popup menu (!nn) if the VM is waiting on one
+        if let VmState::WaitingPopup { menu_id } = *self.macro_vm.state() {
+            if let Some(menu) = self.macro_vm.find_menu(menu_id).cloned() {
+                let len = menu.items.len();
+                while let Some(k) = self.macro_state.key_queue.pop_front() {
+                    match k {
+                        0x1B => {
+                            self.macro_vm.resume_popup(-1);
+                            break;
+                        }
+                        0x0D => {
+                            self.macro_vm.resume_popup(self.macro_popup_selected as i16);
+                            break;
+                        }
+                        0x05 | 0x1E => {
+                            if len > 0 {
+                                self.macro_popup_selected =
+                                    (self.macro_popup_selected + len - 1) % len;
+                            }
+                        }
+                        0x18 | 0x1F => {
+                            if len > 0 {
+                                self.macro_popup_selected = (self.macro_popup_selected + 1) % len;
+                            }
+                        }
+                        c if (b'1' as i16..=b'9' as i16).contains(&c) => {
+                            let idx = (c - b'1' as i16) as usize;
+                            if idx < len {
+                                self.macro_vm.resume_popup(idx as i16);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                self.macro_vm.resume_popup(-1);
+            }
+        }
+
+        let mut vm = std::mem::replace(&mut self.macro_vm, MacroVm::new());
+        if let Err(err) = vm.run_steps(self, 4000) {
+            self.status_message = format!("マクロ実行エラー: {}", err);
+            vm.abort();
+        }
+        self.macro_vm = vm;
+        if self.macro_state.redraw_requests > 0 {
+            self.macro_state.redraw_requests = 0;
+            self.need_scroll_to_cursor = true;
+        }
+    }
+
+    fn egui_key_to_vz_code(key: Key, modifiers: egui::Modifiers) -> i16 {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        match key {
+            Key::Escape => 0x1B,
+            Key::Enter => 0x0D,
+            Key::Tab => 0x09,
+            Key::Backspace => 0x08,
+            Key::Space => 0x20,
+            Key::ArrowUp => 0x05,
+            Key::ArrowDown => 0x18,
+            Key::ArrowLeft => 0x13,
+            Key::ArrowRight => 0x04,
+            Key::Home => 0x11,
+            Key::End => 0x03,
+            Key::PageUp => 0x12,
+            Key::PageDown => 0x03,
+            Key::Insert => 0x16,
+            Key::Delete => 0x07,
+            Key::Num0 => b'0' as i16,
+            Key::Num1 => b'1' as i16,
+            Key::Num2 => b'2' as i16,
+            Key::Num3 => b'3' as i16,
+            Key::Num4 => b'4' as i16,
+            Key::Num5 => b'5' as i16,
+            Key::Num6 => b'6' as i16,
+            Key::Num7 => b'7' as i16,
+            Key::Num8 => b'8' as i16,
+            Key::Num9 => b'9' as i16,
+            Key::A => if ctrl { 0x01 } else { b'a' as i16 },
+            Key::B => if ctrl { 0x02 } else { b'b' as i16 },
+            Key::C => if ctrl { 0x03 } else { b'c' as i16 },
+            Key::D => if ctrl { 0x04 } else { b'd' as i16 },
+            Key::E => if ctrl { 0x05 } else { b'e' as i16 },
+            Key::F => if ctrl { 0x06 } else { b'f' as i16 },
+            Key::G => if ctrl { 0x07 } else { b'g' as i16 },
+            Key::H => if ctrl { 0x08 } else { b'h' as i16 },
+            Key::I => if ctrl { 0x09 } else { b'i' as i16 },
+            Key::J => if ctrl { 0x0A } else { b'j' as i16 },
+            Key::K => if ctrl { 0x0B } else { b'k' as i16 },
+            Key::L => if ctrl { 0x0C } else { b'l' as i16 },
+            Key::M => if ctrl { 0x0D } else { b'm' as i16 },
+            Key::N => if ctrl { 0x0E } else { b'n' as i16 },
+            Key::O => if ctrl { 0x0F } else { b'o' as i16 },
+            Key::P => if ctrl { 0x10 } else { b'p' as i16 },
+            Key::Q => if ctrl { 0x11 } else { b'q' as i16 },
+            Key::R => if ctrl { 0x12 } else { b'r' as i16 },
+            Key::S => if ctrl { 0x13 } else { b's' as i16 },
+            Key::T => if ctrl { 0x14 } else { b't' as i16 },
+            Key::U => if ctrl { 0x15 } else { b'u' as i16 },
+            Key::V => if ctrl { 0x16 } else { b'v' as i16 },
+            Key::W => if ctrl { 0x17 } else { b'w' as i16 },
+            Key::X => if ctrl { 0x18 } else { b'x' as i16 },
+            Key::Y => if ctrl { 0x19 } else { b'y' as i16 },
+            Key::Z => if ctrl { 0x1A } else { b'z' as i16 },
+            _ => 0,
+        }
+    }
+}
+
+impl EditorBridge for LzEditorApp {
+    fn get_system_mode(&self) -> i16 {
+        match self.mode {
+            AppMode::Editor => 0,
+            AppMode::Filer => 3,
+        }
+    }
+
+    fn get_cursor_char_info(&self) -> (i16, i16, i16) {
+        let buf = &self.buffers[self.active_buf].buffer;
+        self.macro_state.cursor_char_info(buf)
+    }
+
+    fn get_logical_pos(&self) -> (usize, usize, usize) {
+        let buf = &self.buffers[self.active_buf].buffer;
+        let ln = buf.cursor_line + 1;
+        let mut cl = 0usize;
+        for line in &buf.lines[..buf.cursor_line] {
+            cl += line.chars().count() + 1;
+        }
+        let cp = cl + buf.cursor_col;
+        (ln, cl, cp)
+    }
+
+    fn get_screen_pos(&self) -> (usize, usize) {
+        let buf = &self.buffers[self.active_buf].buffer;
+        let lx = buf.visual_col_at(buf.cursor_line, buf.cursor_col);
+        let ly = buf
+            .cursor_line
+            .saturating_sub(self.macro_state.viewport_top_line);
+        (lx, ly)
+    }
+
+    fn get_window_size(&self) -> (usize, usize, usize) {
+        (
+            self.macro_state.window_cols,
+            self.macro_state.window_rows,
+            self.macro_state.window_cols,
+        )
+    }
+
+    fn get_buffer_info(&self) -> (usize, usize) {
+        (self.active_buf + 1, self.buffers.len())
+    }
+
+    fn get_block_mode(&mut self) -> i16 {
+        let buf = &self.buffers[self.active_buf].buffer;
+        self.macro_state.sync_block_mode_from_buffer(buf)
+    }
+
+    fn set_block_mode(&mut self, mode: i16) {
+        self.macro_state.block_mode = mode;
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        if mode == 0 {
+            buf.clear_selection();
+        } else if buf.selection_anchor.is_none() {
+            buf.begin_selection();
+        }
+    }
+
+    fn get_insert_mode(&self) -> i16 {
+        self.macro_state.insert_mode
+    }
+
+    fn set_insert_mode(&mut self, mode: i16) {
+        self.macro_state.insert_mode = mode;
+    }
+
+    fn get_auto_indent(&self) -> bool {
+        self.macro_state.auto_indent
+    }
+
+    fn set_auto_indent(&mut self, enabled: bool) {
+        self.macro_state.auto_indent = enabled;
+    }
+
+    fn get_paste_advance(&self) -> bool {
+        self.macro_state.paste_advance_cursor
+    }
+
+    fn set_paste_advance(&mut self, enabled: bool) {
+        self.macro_state.paste_advance_cursor = enabled;
+    }
+
+    fn get_dirty_flag(&self) -> i16 {
+        let buf = &self.buffers[self.active_buf].buffer;
+        if let Some(mr) = self.macro_state.special_mr {
+            mr
+        } else if buf.dirty {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn set_dirty_flag(&mut self, mr: i16) {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        match mr {
+            0 => {
+                self.macro_state.special_mr = None;
+                buf.dirty = false;
+            }
+            1 => {
+                self.macro_state.special_mr = None;
+                buf.dirty = true;
+            }
+            other => {
+                self.macro_state.special_mr = Some(other);
+            }
+        }
+    }
+
+    fn get_tab_width(&self) -> i16 {
+        self.macro_state.tab_width
+    }
+
+    fn set_tab_width(&mut self, ht: i16) {
+        self.macro_state.tab_width = ht.clamp(1, 32);
+    }
+
+    fn locate_x(&mut self, vcol: usize) {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state.locate_x(buf, vcol);
+    }
+
+    fn locate_y(&mut self, screen_row: usize) {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state.locate_y(buf, screen_row);
+    }
+
+    fn output_char(&mut self, ch: char) {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state.output_char(buf, ch);
+    }
+
+    fn output_str(&mut self, text: &str) {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state.output_str(buf, text);
+    }
+
+    fn execute_command(&mut self, cmd: CommandCode) -> i16 {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state.execute_buffer_command(buf, cmd)
+    }
+
+    fn execute_command_with_arg(&mut self, cmd: CommandCode, arg: i16) -> i16 {
+        let buf = &mut self.buffers[self.active_buf].buffer;
+        self.macro_state
+            .execute_buffer_command_with_arg(buf, cmd, arg)
+    }
+
+    fn poll_key(&mut self) -> i16 {
+        self.macro_state.key_queue.pop_front().unwrap_or(0)
+    }
+
+    fn set_status_message(&mut self, msg: &str) {
+        self.status_message = msg.to_string();
+    }
+
+    fn beep(&mut self, duration_ticks: i16) {
+        self.macro_state.beep_count += 1;
+        self.macro_state.last_beep_ticks = duration_ticks;
+    }
+
+    fn set_silent(&mut self, silent: bool) {
+        self.macro_state.silent = silent;
+    }
+
+    fn request_redraw(&mut self) {
+        self.macro_state.silent = false;
+        self.macro_state.redraw_requests += 1;
+    }
+
+    fn cursor_rest_of_line(&self) -> String {
+        let buf = &self.buffers[self.active_buf].buffer;
+        let line = &buf.lines[buf.cursor_line];
+        let sb = char_to_byte_idx(line, buf.cursor_col);
+        line[sb..].to_string()
     }
 }
 
@@ -8790,6 +9174,10 @@ mod tests {
             child_exited_quit_daemon: false,
             raise_frames: 0,
             raise_level_active: false,
+            macro_vm: MacroVm::new(),
+            macro_state: BufferMacroState::default(),
+            read_only: false,
+            macro_popup_selected: 0,
         }
     }
 

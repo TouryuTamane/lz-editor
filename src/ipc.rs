@@ -78,6 +78,9 @@ pub struct CliArgs {
     pub daemon: bool,
     pub toggle: bool,
     pub x11: bool,
+    pub read_only: bool,
+    pub def_files: Vec<PathBuf>,
+    pub startup_macro: Option<String>,
     pub show_help: bool,
     pub show_version: bool,
     pub files: Vec<PathBuf>,
@@ -98,6 +101,7 @@ impl CliArgs {
     {
         let mut parsed = Self::default();
         let mut positional_only = false;
+        let mut positional_defs: Vec<PathBuf> = Vec::new();
         let mut iter = args.into_iter();
 
         while let Some(raw) = iter.next() {
@@ -111,6 +115,12 @@ impl CliArgs {
                 "-z" | "--daemon" => parsed.daemon = true,
                 "--toggle" => parsed.toggle = true,
                 "--x11" => parsed.x11 = true,
+                "-r" | "--read-only" => parsed.read_only = true,
+                "-d" | "--def" => {
+                    if let Some(val) = iter.next() {
+                        parsed.def_files.push(PathBuf::from(val.as_ref()));
+                    }
+                }
                 "-h" | "--help" => parsed.show_help = true,
                 "-V" | "--version" => parsed.show_version = true,
                 "--gui-child" => parsed.gui_child = true,
@@ -131,12 +141,43 @@ impl CliArgs {
                         parsed.session_file = Some(PathBuf::from(val.as_ref()));
                     }
                 }
+                other if other.starts_with("-d") && other.len() > 2 && !other.starts_with("--") => {
+                    parsed.def_files.push(PathBuf::from(&other[2..]));
+                }
+                other if other.starts_with('+') && other.len() > 1 => {
+                    parsed.startup_macro = Some(other[1..].to_string());
+                }
                 other => {
-                    parsed.files.push(PathBuf::from(other));
+                    let p = PathBuf::from(other);
+                    let is_def = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("def"));
+                    if is_def {
+                        parsed.def_files.push(p.clone());
+                        positional_defs.push(p);
+                    } else {
+                        parsed.files.push(p);
+                    }
                 }
             }
         }
+
+        // If a `.def` file was passed positionally without `+Macro` and without any other files
+        // (e.g. `lz VZ.DEF`), also open it in the editor buffer so the user can view/edit it.
+        if !positional_defs.is_empty() && parsed.startup_macro.is_none() && parsed.files.is_empty()
+        {
+            parsed.files.extend(positional_defs);
+        }
+
         parsed
+    }
+
+    /// Returns `true` when standalone macro or read-only flags were specified on the command line
+    /// (`-d`, `.def`, `+Macro`, or `-r`), which should run in a dedicated window rather than
+    /// merging into an existing background TSR resident session.
+    pub fn has_standalone_macro_or_ro_opts(&self) -> bool {
+        self.read_only || !self.def_files.is_empty() || self.startup_macro.is_some()
     }
 
     /// Build the IPC commands to forward when another `lz` instance is already running.
@@ -167,14 +208,17 @@ pub fn cli_help_text() -> String {
         "LZ Editor v{}\n\
          \n\
          Usage:\n\
-         \x20 lz [OPTIONS] [FILE...]\n\
+         \x20 lz [OPTIONS] [+<MACRO>] [FILE...]\n\
          \n\
          Options:\n\
-         \x20 -z, --daemon   Start hidden in background TSR resident mode\n\
-         \x20 --toggle       Toggle window visibility if running, or launch normally\n\
-         \x20 --x11          Force X11 / XWayland backend (sets WINIT_UNIX_BACKEND=x11)\n\
-         \x20 -h, --help     Show this help message and exit\n\
-         \x20 -V, --version  Show version information and exit\n",
+         \x20 -d, --def <FILE.DEF>  Load VZ macro definition (.DEF) file\n\
+         \x20 +<NAME|NUM>           Auto-run macro by title or number on startup (e.g. +Game, +80)\n\
+         \x20 -r, --read-only       Start in read-only mode (prevents accidental disk overwrites)\n\
+         \x20 -z, --daemon          Start hidden in background TSR resident mode\n\
+         \x20 --toggle              Toggle window visibility if running, or launch normally\n\
+         \x20 --x11                 Force X11 / XWayland backend (sets WINIT_UNIX_BACKEND=x11)\n\
+         \x20 -h, --help            Show this help message and exit\n\
+         \x20 -V, --version         Show version information and exit\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -427,6 +471,34 @@ mod tests {
         assert!(child_args.new_buffer);
         assert!(child_args.confirm_quit);
         assert_eq!(child_args.files, vec![PathBuf::from("extra.txt")]);
+    }
+
+    #[test]
+    fn test_cli_macro_def_and_readonly_args() {
+        // Classic `vz -r +Game game.def` style
+        let vz_style = CliArgs::parse(["-r", "+Game", "GAME.DEF"]);
+        assert!(vz_style.read_only);
+        assert_eq!(vz_style.startup_macro.as_deref(), Some("Game"));
+        assert_eq!(vz_style.def_files, vec![PathBuf::from("GAME.DEF")]);
+        assert!(
+            vz_style.files.is_empty(),
+            "when +Macro is given, positional .DEF should not clutter buffer list"
+        );
+        assert!(vz_style.has_standalone_macro_or_ro_opts());
+
+        // `-d <path.def>` + `-d<attached.def>` + `+80` + target text file
+        let explicit_d = CliArgs::parse(["-d", "VZ.DEF", "-dTOOL.DEF", "+80", "memo.txt"]);
+        assert_eq!(
+            explicit_d.def_files,
+            vec![PathBuf::from("VZ.DEF"), PathBuf::from("TOOL.DEF")]
+        );
+        assert_eq!(explicit_d.startup_macro.as_deref(), Some("80"));
+        assert_eq!(explicit_d.files, vec![PathBuf::from("memo.txt")]);
+
+        // Editing a `.DEF` file directly without `+Macro` (`lz VZ.DEF`) loads macros AND opens it in buffer
+        let edit_def = CliArgs::parse(["VZ.DEF"]);
+        assert_eq!(edit_def.def_files, vec![PathBuf::from("VZ.DEF")]);
+        assert_eq!(edit_def.files, vec![PathBuf::from("VZ.DEF")]);
     }
 
     #[test]
