@@ -77,7 +77,7 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Press `Ctrl+Q` → `P` (or `ファイル` → `印刷...`) to choose between **Source Code Print** (clean white-background monospace `<pre>` with toggleable line numbers) and **Markdown Formatted Print** (headings, lists, tasks, tables, quotes, and code blocks with `@media print` CSS). Generates `/tmp/lz-print-<timestamp>.html` and opens it via `xdg-open`, automatically invoking the OS print dialog via `window.print()` with zero binary bloat.
 - **Single-Instance Unix Socket IPC & TSR Resident Mode (`-z` / `--toggle`) / 2重起動防止＆TSR常駐モード (v0.5.0)**  
   Uses a per-user Unix domain socket (`$XDG_RUNTIME_DIR/lz-editor.sock` or `/tmp/lz-editor-$USER.sock`) to prevent duplicate instances—subsequent launches forward `OPEN <path>`, `SHOW`, or `TOGGLE` to the running process and exit immediately. Launch hidden in the background with `lz -z` (`--daemon`), toggle visibility anytime with `lz --toggle`, or enable **常駐モード（TSRモード）** in Settings (`config.toml`). When resident mode is ON, the window title displays `[常駐]`, `^Q` → `Q` and the window `×` button hide the window while keeping buffers in memory, and only `^Q` → `X` fully exits (with unsaved confirmation).
-- **VZ-Compatible Macro Engine (`MacroVm` / `EditorBridge`) & Unmodified `GAME.DEF` Support / VZ 互換マクロエンジン＆本家 `GAME.DEF` 無改造動作 (v0.6.0-dev)**  
+- **VZ-Compatible Macro Engine (`MacroVm` / `EditorBridge`) & Unmodified `GAME.DEF` Support / VZ 互換マクロエンジン＆本家 `GAME.DEF` 無改造動作 (v0.6.0)**  
   Clean-room VZ macro lexer, AST, recursive-descent parser, and non-blocking coroutine virtual machine (`MacroVm`) connected to the editor via `EditorBridge`. Automatically decodes Shift-JIS (CP932 + PC-98 box-drawing) and UTF-8 `.DEF` files, and supports 16-bit signed arithmetic, system variables & save stack (`mr[`/`du]`), control flow (`?`/`??`/`?.`, loops, `>?{}`/`>!{}` switches, `&nn`/`&q` subroutines, `>>`/`>+n`/`>^` jumps), pop-up menus (`!nn`), non-blocking timers/key input (`&w`/`&k`), `&m` printf messages, and DOS time shim (`&i($21)`). Runs authentic unmodified VZ `.DEF` macros—including the classic **`GAME.DEF` (Tetris)**—with CJK display-width (`width_cjk`) alignment for `■`/`□`/box-drawing characters.
 
 ---
@@ -254,7 +254,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.5.2）
+### Completed / 実装済み（〜 v0.6.0）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -266,11 +266,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.5.0**: Lightweight HTML print (`^Q P` with Source Code & Markdown formatted modes via `xdg-open` + `window.print()`), Unix domain socket single-instance IPC, TSR resident mode (`config.toml` & Settings checkbox, `[常駐]` title, `^Q Q` / `×` hide-to-background, `^Q X` full quit), and CLI switches (`-z`/`--daemon`, `--toggle`)
 - [x] **v0.5.1**: Wayland/GNOME TSR resident-mode startup hide and close-guard improvements
 - [x] **v0.5.2**: Pure-Rust `ksni` Linux system tray icon & menu (`Toggle` / `New Buffer` / `Exit`), headless parent daemon + `--gui-child` subprocess separation with atomic session handoff for reliable foreground re-mapping on Wayland/GNOME, and immediate D-Bus tray cleanup on full exit
-
-### In Progress / 開発中（v0.6.0-dev）
-
-- [x] **VZ 互換マクロエンジン Phase 1（字句解析・AST・パーサー）** — Clean-room `.DEF` Shift-JIS (CP932 + PC-98 box-drawing) / UTF-8 decoder, lexer, AST, and recursive-descent parser for `* M` macro and `* P` pop-up menu sections
-- [x] **VZ 互換マクロエンジン Phase 2（`MacroVm` / `EditorBridge` / CLI 起動）** — Non-blocking coroutine VM (`MacroVm`), decoupled `EditorBridge` (`BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
+- [x] **v0.6.0**: Clean-room VZ-compatible macro engine (Shift-JIS/UTF-8 `.DEF` decoder, lexer, AST, recursive-descent parser, non-blocking coroutine `MacroVm`, and decoupled `EditorBridge` / `BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
 
 ### Planned / 今後の予定
 
