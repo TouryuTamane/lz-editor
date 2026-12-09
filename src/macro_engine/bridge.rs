@@ -1062,11 +1062,22 @@ pub trait EditorBridge {
     }
     fn set_show_whitespace(&mut self, _enabled: bool) {}
 
+    /// Optional host editor display option `Dl` (show line numbers gutter).
+    fn get_show_line_numbers(&self) -> Option<bool> {
+        None
+    }
+    fn set_show_line_numbers(&mut self, _enabled: bool) {}
+
     /// Optional host editor read-only / view mode flag `ro`.
     fn get_read_only(&self) -> Option<bool> {
         None
     }
     fn set_read_only(&mut self, _enabled: bool) {}
+
+    /// Optional host editor split window mode (`wt`: 0 = single, 1 = horizontal, 2 = vertical).
+    fn get_split_mode(&self) -> Option<i16> {
+        None
+    }
 }
 
 /// Self-contained headless editor implementing [`EditorBridge`] over [`TextBuffer`] for unit and

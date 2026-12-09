@@ -40,6 +40,10 @@ pub enum VmState {
     WaitingPopup { menu_id: u8, scope_id: u32 },
     /// Suspended on `&p` blocking key input awaiting next key press (`r`).
     WaitingKeyPause,
+    /// Suspended on `&g(prompt)` single-line string input awaiting submission into `pw` (`r`).
+    WaitingLineInput { prompt: String },
+    /// Suspended on `&a(msg)` Yes/No confirmation dialog awaiting user choice (`r = 1` or `0`).
+    WaitingConfirm { message: String },
     /// Current macro invocation completed cleanly (`.`, `/`, `&q`, or end of body).
     Finished,
 }
@@ -810,11 +814,43 @@ impl MacroVm {
         }
     }
 
-    /// Resume from [`VmState::WaitingKeyPause`] (`&p`) with a VZ 16-bit keycode.
+    /// Resume from [`VmState::WaitingKeyPause`] (`&p`) with a VZ 16-bit keycode
+    /// (normalizing raw BIOS/control keycodes into VZ command keycodes like `0x0103` for ESC).
     pub fn resume_key_pause(&mut self, key_code: i16) {
         if self.state == VmState::WaitingKeyPause {
-            self.reg_r = key_code;
-            self.internal_reg = key_code;
+            let normalized = raw_vz_key_to_command_keycode(key_code);
+            self.reg_r = normalized;
+            self.internal_reg = normalized;
+            self.state = VmState::Running;
+        }
+    }
+
+    /// Resume from [`VmState::WaitingLineInput`] (`&g`) with submitted text (written to `pw`,
+    /// setting `r` to character count >= 0) or `None` on ESC cancel (`r = -1`).
+    pub fn resume_line_input(&mut self, text: Option<&str>) {
+        if matches!(self.state, VmState::WaitingLineInput { .. }) {
+            match text {
+                Some(s) => {
+                    self.write_cstring_sjis(PW_WORK_ADDR, s);
+                    let len = s.chars().count().min(i16::MAX as usize) as i16;
+                    self.reg_r = len;
+                    self.internal_reg = len;
+                }
+                None => {
+                    self.reg_r = -1;
+                    self.internal_reg = -1;
+                }
+            }
+            self.state = VmState::Running;
+        }
+    }
+
+    /// Resume from [`VmState::WaitingConfirm`] (`&a`) with `confirmed` (`true` => `r = 1`, `false` => `r = 0`).
+    pub fn resume_confirm(&mut self, confirmed: bool) {
+        if matches!(self.state, VmState::WaitingConfirm { .. }) {
+            let val = i16::from(confirmed);
+            self.reg_r = val;
+            self.internal_reg = val;
             self.state = VmState::Running;
         }
     }
@@ -849,7 +885,9 @@ impl MacroVm {
                 .unwrap_or(bridge.get_window_size().2 as i16),
             "wn" => bridge.get_buffer_info().0 as i16,
             "wc" => bridge.get_buffer_info().1 as i16,
-            "wt" => *self.vars.get("wt").unwrap_or(&0),
+            "wt" => bridge
+                .get_split_mode()
+                .unwrap_or_else(|| *self.vars.get("wt").unwrap_or(&0)),
             "tc" => 20,
             "mb" => bridge.get_block_mode(),
             "mi" => bridge.get_insert_mode(),
@@ -864,6 +902,10 @@ impl MacroVm {
                 .get_show_whitespace()
                 .map(i16::from)
                 .unwrap_or_else(|| *self.vars.get("dt").unwrap_or(&0)),
+            "dl" => bridge
+                .get_show_line_numbers()
+                .map(i16::from)
+                .unwrap_or_else(|| *self.vars.get("dl").unwrap_or(&1)),
             "ro" => bridge
                 .get_read_only()
                 .map(i16::from)
@@ -896,6 +938,10 @@ impl MacroVm {
             "dt" => {
                 self.vars.insert(key, i16::from(val != 0));
                 bridge.set_show_whitespace(val != 0);
+            }
+            "dl" => {
+                self.vars.insert(key, i16::from(val != 0));
+                bridge.set_show_line_numbers(val != 0);
             }
             "ro" => {
                 self.vars.insert(key, i16::from(val != 0));
@@ -992,7 +1038,9 @@ impl MacroVm {
                     return Ok(self.state.clone());
                 }
             }
-            VmState::WaitingPopup { .. } => return Ok(self.state.clone()),
+            VmState::WaitingPopup { .. }
+            | VmState::WaitingLineInput { .. }
+            | VmState::WaitingConfirm { .. } => return Ok(self.state.clone()),
             VmState::WaitingKeyPause => {
                 let k = bridge.poll_key();
                 if k != 0 {
@@ -1642,11 +1690,13 @@ impl MacroVm {
                 self.reg_r = k;
                 Ok(None)
             }
-            // `&p`: Blocking key wait
+            // `&p`: Blocking key wait (returns VZ command keycode e.g. 0x0103=ESC, 0x0105..0x0108=arrows, or char code)
             "p" => {
                 let k = bridge.poll_key();
                 if k != 0 {
-                    self.reg_r = k;
+                    let normalized = raw_vz_key_to_command_keycode(k);
+                    self.reg_r = normalized;
+                    self.internal_reg = normalized;
                     Ok(None)
                 } else {
                     bridge.set_silent(false);
@@ -1778,16 +1828,17 @@ impl MacroVm {
                 self.reg_r = pos;
                 Ok(None)
             }
-            // Safe stubs for non-blocking / optional system calls (`&v`, `&c`, `&l`, `&t`, `&a`, `&g`, `&e`, `&z`, `&Zd`, `&Zs`)
+            // `&a(msg_or_id, args...)`: Interactive Y/N confirmation prompt (`r = 1` for Yes, `0` for No/ESC)
             "a" => {
-                // Default non-interactive confirm: Yes (`1`)
-                self.reg_r = 1;
-                Ok(None)
+                let message = self.eval_printf_args(args, bridge)?;
+                bridge.set_silent(false);
+                Ok(Some(VmState::WaitingConfirm { message }))
             }
+            // `&g(prompt, ...)`: Interactive 1-line string input into `pw` (`r >= 0` on Enter, `-1` on ESC)
             "g" => {
-                // Default non-interactive line prompt when headless: cancel (`-1`)
-                self.reg_r = -1;
-                Ok(None)
+                let prompt = self.eval_printf_args(args, bridge)?;
+                bridge.set_silent(false);
+                Ok(Some(VmState::WaitingLineInput { prompt }))
             }
             "e" => {
                 let code = self.eval_string_arg(args, 0, bridge)?;
@@ -1864,8 +1915,8 @@ impl MacroVm {
             if u >= PU_WORK_ADDR {
                 self.read_cstring_sjis(u, None)
             } else {
-                // Built-in numeric VZ message ID (`&m(6)`, `&m(36)`)
-                return Ok(format!("Message #{val}"));
+                // Built-in numeric VZ message ID (`&m(6)`, `&m(36)`, `&a(37)`)
+                return Ok(vz_builtin_message(val));
             }
         };
 
@@ -2172,3 +2223,44 @@ fn apply_compound_assign_i16(op: AssignOp, cur: i16, rhs: i16) -> i16 {
         AssignOp::BitOrAssign => cur | rhs,
     }
 }
+
+/// Normalize a raw BIOS/ASCII keycode into the VZ command keycode space used by `&p` / `&o`:
+/// - Already-encoded VZ command keycodes (`0x0101..=0x0163`) pass through unchanged.
+/// - Control / cursor keys map to their VZ `#nn` command keycodes (`0x0103` = `#[` Escape,
+///   `0x0104` = `#m` Enter, `0x0105..=0x0108` = Up/Down/Left/Right, etc.).
+/// - Printable character codes pass through unchanged.
+pub fn raw_vz_key_to_command_keycode(raw: i16) -> i16 {
+    let u = raw as u16;
+    if (0x0101..=0x0163).contains(&u) {
+        return raw;
+    }
+    match raw {
+        0x1B => 0x0103, // Escape -> #[ (#03)
+        0x0D => 0x0104, // Enter / ^M -> #m (#04)
+        0x05 => 0x0105, // Up / ^E -> #e (#05)
+        0x18 => 0x0106, // Down / ^X -> #x (#06)
+        0x13 => 0x0107, // Left / ^S -> #s (#07)
+        0x04 => 0x0108, // Right / ^D -> #d (#08)
+        0x01 => 0x0109, // ^A Word Left -> #a (#09)
+        0x06 => 0x010A, // ^F Word Right -> #f (#10)
+        0x11 => 0x010B, // Home -> #< (#11)
+        0x16 => 0x010D, // Insert / ^V -> #v (#13)
+        0x08 => 0x010E, // Backspace / ^H -> #h (#14)
+        0x07 => 0x010F, // Delete / ^G -> #g (#15)
+        0x09 => 0x0115, // Tab -> #21
+        0x12 => 0x0123, // PageUp / ^R -> #r (#35)
+        0x03 => 0x0124, // PageDown / ^C -> #c (#36)
+        other => other,
+    }
+}
+
+/// Resolve common VZ built-in numeric message IDs (used by `&m(id)` and `&a(id)`).
+fn vz_builtin_message(id: i16) -> String {
+    match id {
+        6 => "これ以上テキストを開けません".to_string(),
+        36 => "読み込み専用ファイルです".to_string(),
+        37 => "編集内容を破棄してやり直しますか？ (Y/N)".to_string(),
+        _ => format!("Message #{id}"),
+    }
+}
+

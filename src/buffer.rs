@@ -32,13 +32,18 @@ fn classify_char(c: char) -> CharClass {
     }
 }
 
-/// Visual column width of a single character in a monospace terminal/editor grid.
-pub fn char_display_width(c: char) -> usize {
+/// Visual column width of a single character in a monospace terminal/editor grid using `tab_width`.
+pub fn char_display_width_with_tab(c: char, tab_width: usize) -> usize {
     if c == '\t' {
-        4
+        tab_width.max(1)
     } else {
         c.width_cjk().unwrap_or(1).max(1)
     }
+}
+
+/// Visual column width of a single character in a monospace terminal/editor grid.
+pub fn char_display_width(c: char) -> usize {
+    char_display_width_with_tab(c, 4)
 }
 
 /// Convert a character index in a line string to its byte index.
@@ -83,12 +88,15 @@ pub fn visual_col_range_to_byte_span(
     start_byte.map(|sb| (sb, end_byte))
 }
 
-/// Expand tabs to spaces for consistent visual width display.
-pub fn expand_tabs_for_display(s: &str) -> String {
+/// Expand tabs to spaces using a configurable `tab_width` for consistent visual width display.
+pub fn expand_tabs_for_display_with_width(s: &str, tab_width: usize) -> String {
+    let tw = tab_width.max(1);
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c == '\t' {
-            out.push_str("    ");
+            for _ in 0..tw {
+                out.push(' ');
+            }
         } else {
             out.push(c);
         }
@@ -105,9 +113,13 @@ pub struct WrapSegment {
     pub end_char: usize,
 }
 
-/// Split a logical line into visual segments that fit within `max_cols` half-width columns.
-/// Full-width characters (width 2) and tabs (width 4) never split mid-character.
-pub fn wrap_line_segments(line: &str, max_cols: usize) -> Vec<WrapSegment> {
+/// Split a logical line into visual segments that fit within `max_cols` half-width columns
+/// using the specified `tab_width`. Full-width characters (width 2) and tabs never split mid-character.
+pub fn wrap_line_segments_with_tab(
+    line: &str,
+    max_cols: usize,
+    tab_width: usize,
+) -> Vec<WrapSegment> {
     let max_cols = max_cols.max(4);
     if line.is_empty() {
         return vec![WrapSegment {
@@ -125,7 +137,7 @@ pub fn wrap_line_segments(line: &str, max_cols: usize) -> Vec<WrapSegment> {
     let mut total_chars = 0usize;
 
     for (char_idx, (byte_idx, ch)) in line.char_indices().enumerate() {
-        let cw = char_display_width(ch);
+        let cw = char_display_width_with_tab(ch, tab_width);
         if col_acc > 0 && col_acc + cw > max_cols {
             segments.push(WrapSegment {
                 start_byte: seg_start_byte,
@@ -149,6 +161,12 @@ pub fn wrap_line_segments(line: &str, max_cols: usize) -> Vec<WrapSegment> {
         end_char: total_chars,
     });
     segments
+}
+
+/// Split a logical line into visual segments that fit within `max_cols` half-width columns.
+/// Full-width characters (width 2) and tabs (width 4) never split mid-character.
+pub fn wrap_line_segments(line: &str, max_cols: usize) -> Vec<WrapSegment> {
+    wrap_line_segments_with_tab(line, max_cols, 4)
 }
 
 /// Given the wrapped segments of a logical line and a character column `cursor_col`,

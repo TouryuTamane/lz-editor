@@ -135,6 +135,7 @@ pub fn sanitize_font_size(size: f32) -> f32 {
 // --- Display & Behavior Option Defaults ---
 pub const DEFAULT_SHOW_NEWLINE: bool = true;
 pub const DEFAULT_SHOW_WHITESPACE: bool = true;
+pub const DEFAULT_SHOW_LINE_NUMBERS: bool = true;
 pub const DEFAULT_WORD_WRAP: bool = false;
 pub const DEFAULT_RESIDENT_MODE: bool = false;
 
@@ -145,6 +146,7 @@ pub struct AppConfig {
     pub window_rows: u32,
     pub show_newline: bool,
     pub show_whitespace: bool,
+    pub show_line_numbers: bool,
     pub word_wrap: bool,
     pub resident_mode: bool,
 }
@@ -157,6 +159,7 @@ impl Default for AppConfig {
             window_rows: DEFAULT_WINDOW_ROWS,
             show_newline: DEFAULT_SHOW_NEWLINE,
             show_whitespace: DEFAULT_SHOW_WHITESPACE,
+            show_line_numbers: DEFAULT_SHOW_LINE_NUMBERS,
             word_wrap: DEFAULT_WORD_WRAP,
             resident_mode: DEFAULT_RESIDENT_MODE,
         }
@@ -240,6 +243,7 @@ impl AppConfig {
              base_font_size = {:.1}\n\
              show_newline = {}\n\
              show_whitespace = {}\n\
+             show_line_numbers = {}\n\
              word_wrap = {}\n\
              resident_mode = {}\n\
              \n\
@@ -249,6 +253,7 @@ impl AppConfig {
             s.base_font_size,
             s.show_newline,
             s.show_whitespace,
+            s.show_line_numbers,
             s.word_wrap,
             s.resident_mode,
             s.window_cols,
@@ -289,6 +294,11 @@ impl AppConfig {
                 ("" | "editor" | "display", "show_whitespace") => {
                     if let Ok(v) = val.parse::<bool>() {
                         cfg.show_whitespace = v;
+                    }
+                }
+                ("" | "editor" | "display", "show_line_numbers") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.show_line_numbers = v;
                     }
                 }
                 ("" | "editor" | "display", "word_wrap") => {
@@ -427,6 +437,7 @@ mod tests {
             window_rows: 36,
             show_newline: false,
             show_whitespace: true,
+            show_line_numbers: false,
             word_wrap: true,
             resident_mode: true,
         };

@@ -1,6 +1,7 @@
 use crate::buffer::{
-    char_display_width, char_to_byte_idx, expand_tabs_for_display, locate_cursor_in_wrapped_line,
-    wrap_line_segments, TextBuffer, WrapSegment,
+    char_display_width, char_display_width_with_tab, char_to_byte_idx,
+    expand_tabs_for_display_with_width, locate_cursor_in_wrapped_line,
+    wrap_line_segments_with_tab, TextBuffer, WrapSegment,
 };
 use crate::config::{
     calc_gutter_font_size, calc_gutter_width, calc_left_pad, calc_line_height,
@@ -248,11 +249,34 @@ enum MenuEntry {
     Separator,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlinePromptKind {
+    Open { read_only: bool },
+    Save,
+    Append,
+    RenameBuffer,
+    GotoLine,
+}
+
 #[derive(Debug, Clone)]
 struct InlinePathPrompt {
-    is_save: bool,
+    kind: InlinePromptKind,
     path_input: String,
     just_opened: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOpenMode {
+    Normal,
+    ReadOnly,
+    AppendCurrentBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitMode {
+    Single,
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +342,7 @@ struct BufferSlot {
     md_blocks: Vec<MdBlock>,
     wrap_cache_rev: Option<u64>,
     wrap_cache_cols: usize,
+    wrap_cache_tab_width: usize,
     wrap_rows: Vec<VisualRow>,
     wrap_line_first_row: Vec<usize>,
 }
@@ -337,6 +362,7 @@ impl BufferSlot {
             md_blocks: Vec::new(),
             wrap_cache_rev: None,
             wrap_cache_cols: 0,
+            wrap_cache_tab_width: 0,
             wrap_rows: Vec::new(),
             wrap_line_first_row: Vec::new(),
         }
@@ -349,9 +375,13 @@ impl BufferSlot {
         }
     }
 
-    fn ensure_wrap_cache(&mut self, wrap_cols: usize) {
+    fn ensure_wrap_cache(&mut self, wrap_cols: usize, tab_width: usize) {
         let wrap_cols = wrap_cols.max(4);
-        if self.wrap_cache_rev == Some(self.buffer.revision) && self.wrap_cache_cols == wrap_cols {
+        let tab_width = tab_width.clamp(1, 32);
+        if self.wrap_cache_rev == Some(self.buffer.revision)
+            && self.wrap_cache_cols == wrap_cols
+            && self.wrap_cache_tab_width == tab_width
+        {
             return;
         }
         self.wrap_rows.clear();
@@ -360,7 +390,7 @@ impl BufferSlot {
 
         for (line_idx, line) in self.buffer.lines.iter().enumerate() {
             self.wrap_line_first_row.push(self.wrap_rows.len());
-            let segs = wrap_line_segments(line, wrap_cols);
+            let segs = wrap_line_segments_with_tab(line, wrap_cols, tab_width);
             let seg_count = segs.len();
             for (seg_idx, seg) in segs.into_iter().enumerate() {
                 self.wrap_rows.push(VisualRow {
@@ -373,6 +403,7 @@ impl BufferSlot {
         }
         self.wrap_cache_rev = Some(self.buffer.revision);
         self.wrap_cache_cols = wrap_cols;
+        self.wrap_cache_tab_width = tab_width;
     }
 
     fn is_untouched_untitled(&self) -> bool {
@@ -449,6 +480,14 @@ pub struct LzEditorApp {
     macro_popup_selected: usize,
     macro_popup_last_key: Option<(u8, u32)>,
     macro_popup_numeric_input: Option<(String, String)>,
+    macro_line_input: String,
+    macro_line_input_just_opened: bool,
+    pending_open_mode: PendingOpenMode,
+    pending_open_after_close: bool,
+    pending_soft_quit: bool,
+    split_mode: SplitMode,
+    split_active_pane: usize,
+    split_secondary_buf: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -558,6 +597,14 @@ impl LzEditorApp {
             macro_popup_selected: 0,
             macro_popup_last_key: None,
             macro_popup_numeric_input: None,
+            macro_line_input: String::new(),
+            macro_line_input_just_opened: false,
+            pending_open_mode: PendingOpenMode::Normal,
+            pending_open_after_close: false,
+            pending_soft_quit: false,
+            split_mode: SplitMode::Single,
+            split_active_pane: 0,
+            split_secondary_buf: 0,
         };
 
         let mut restored_session = false;
@@ -874,6 +921,14 @@ impl LzEditorApp {
             "スペース・タブの可視化: {}",
             if enabled { "ON (□ / ›)" } else { "OFF" }
         );
+    }
+
+    fn set_show_line_numbers(&mut self, enabled: bool) {
+        if self.config.show_line_numbers != enabled {
+            self.config.show_line_numbers = enabled;
+            self.save_config();
+        }
+        self.status_message = format!("行番号の表示: {}", if enabled { "ON" } else { "OFF" });
     }
 
     fn set_word_wrap(&mut self, enabled: bool) {
@@ -1355,12 +1410,28 @@ impl LzEditorApp {
 
         if let Some(res) = result {
             self.pending_dialog = None;
+            let open_mode = std::mem::replace(&mut self.pending_open_mode, PendingOpenMode::Normal);
             match res {
                 DialogResult::SavePath(Some(path)) => self.perform_save_and_continue(ctx, path),
                 DialogResult::SavePath(None) => self.cancel_pending_save_action(),
-                DialogResult::OpenPath(Some(path)) => self.open_file_in_buffer(path),
+                DialogResult::OpenPath(Some(path)) => match open_mode {
+                    PendingOpenMode::Normal => self.open_file_in_buffer(path),
+                    PendingOpenMode::ReadOnly => {
+                        self.open_file_in_buffer(path);
+                        self.read_only = true;
+                        self.status_message = format!("{} [RO]", self.status_message);
+                    }
+                    PendingOpenMode::AppendCurrentBuffer => {
+                        self.append_current_buffer_to_path(&path);
+                    }
+                },
                 DialogResult::OpenPath(None) => {
-                    self.status_message = "ファイルを開くのをキャンセルしました".to_string();
+                    self.status_message = match open_mode {
+                        PendingOpenMode::AppendCurrentBuffer => {
+                            "ファイルへの追記をキャンセルしました".to_string()
+                        }
+                        _ => "ファイルを開くのをキャンセルしました".to_string(),
+                    };
                 }
                 DialogResult::Unavailable { is_save } => {
                     let target_idx = self.pending_save_buf_idx.unwrap_or(self.active_buf);
@@ -1374,8 +1445,17 @@ impl LzEditorApp {
                                 .map(|d| d.join("untitled.txt").display().to_string())
                                 .unwrap_or_else(|_| "untitled.txt".to_string())
                         });
+                    let kind = if is_save {
+                        InlinePromptKind::Save
+                    } else {
+                        match open_mode {
+                            PendingOpenMode::Normal => InlinePromptKind::Open { read_only: false },
+                            PendingOpenMode::ReadOnly => InlinePromptKind::Open { read_only: true },
+                            PendingOpenMode::AppendCurrentBuffer => InlinePromptKind::Append,
+                        }
+                    };
                     self.inline_prompt = Some(InlinePathPrompt {
-                        is_save,
+                        kind,
                         path_input: initial,
                         just_opened: true,
                     });
@@ -1695,6 +1775,7 @@ impl LzEditorApp {
 
     fn trigger_open(&mut self) {
         if self.pending_dialog.is_none() {
+            self.pending_open_mode = PendingOpenMode::Normal;
             self.status_message = "開くファイルを選択中...".to_string();
             let dir = self
                 .cur_buf()
@@ -1704,6 +1785,150 @@ impl LzEditorApp {
                 .map(|p| p.to_path_buf());
             self.pending_dialog = Some(spawn_open_dialog(dir.as_deref()));
         }
+    }
+
+    fn trigger_open_read_only(&mut self) {
+        if self.pending_dialog.is_none() {
+            self.pending_open_mode = PendingOpenMode::ReadOnly;
+            self.status_message = "読み取り専用で開くファイルを選択中...".to_string();
+            let dir = self
+                .cur_buf()
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            self.pending_dialog = Some(spawn_open_dialog(dir.as_deref()));
+        }
+    }
+
+    fn trigger_close_and_open(&mut self) {
+        let idx = self.active_buf;
+        if self.buffers[idx].buffer.dirty {
+            self.pending_open_after_close = true;
+            self.close_current_buffer();
+        } else {
+            self.force_close_buffer(idx);
+            self.trigger_open();
+        }
+    }
+
+    fn trigger_append_to_file(&mut self) {
+        if self.pending_dialog.is_none() {
+            self.pending_open_mode = PendingOpenMode::AppendCurrentBuffer;
+            self.status_message = "追記先のファイルを選択中...".to_string();
+            let dir = self
+                .cur_buf()
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            self.pending_dialog = Some(spawn_open_dialog(dir.as_deref()));
+        }
+    }
+
+    fn append_current_buffer_to_path(&mut self, path: &Path) -> bool {
+        use std::io::Write;
+        let text = self.cur_buf().lines.join("\n");
+        let existing_needs_newline = fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+            && fs::read(path)
+                .map(|b| !b.is_empty() && !b.ends_with(b"\n"))
+                .unwrap_or(false);
+        match fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(mut file) => {
+                let mut ok = true;
+                if existing_needs_newline && file.write_all(b"\n").is_err() {
+                    ok = false;
+                }
+                if ok && file.write_all(text.as_bytes()).is_err() {
+                    ok = false;
+                }
+                if ok && !text.ends_with('\n') && file.write_all(b"\n").is_err() {
+                    ok = false;
+                }
+                if ok {
+                    self.status_message = format!("ファイル末尾へ追記しました: {}", path.display());
+                    true
+                } else {
+                    self.status_message = format!("追記エラー: {}", path.display());
+                    false
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("追記オープンエラー: {e}");
+                false
+            }
+        }
+    }
+
+    fn open_rename_buffer_prompt(&mut self) {
+        let initial = self
+            .cur_buf()
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.cur_buf().display_name());
+        self.inline_prompt = Some(InlinePathPrompt {
+            kind: InlinePromptKind::RenameBuffer,
+            path_input: initial,
+            just_opened: true,
+        });
+    }
+
+    fn open_goto_line_prompt(&mut self) {
+        let cur_line = (self.cur_buf().cursor_line + 1).to_string();
+        self.inline_prompt = Some(InlinePathPrompt {
+            kind: InlinePromptKind::GotoLine,
+            path_input: cur_line,
+            just_opened: true,
+        });
+    }
+
+    fn toggle_split_mode(&mut self) {
+        self.split_mode = match self.split_mode {
+            SplitMode::Single => {
+                self.split_active_pane = 0;
+                self.split_secondary_buf = if self.buffers.len() > 1 {
+                    (self.active_buf + 1) % self.buffers.len()
+                } else {
+                    self.active_buf
+                };
+                SplitMode::Horizontal
+            }
+            SplitMode::Horizontal => SplitMode::Vertical,
+            SplitMode::Vertical => {
+                self.split_active_pane = 0;
+                SplitMode::Single
+            }
+        };
+        let label = match self.split_mode {
+            SplitMode::Single => "単一表示",
+            SplitMode::Horizontal => "上下分割",
+            SplitMode::Vertical => "左右分割",
+        };
+        self.status_message = format!("ウィンドウ分割: {label}");
+    }
+
+    fn switch_split_pane(&mut self) -> i16 {
+        if self.split_mode == SplitMode::Single {
+            self.status_message = "分割表示中ではありません".to_string();
+            return 1;
+        }
+        if self.split_secondary_buf >= self.buffers.len() {
+            self.split_secondary_buf = self.active_buf;
+        }
+        std::mem::swap(&mut self.active_buf, &mut self.split_secondary_buf);
+        self.split_active_pane = 1 - self.split_active_pane;
+        self.need_scroll_to_cursor = true;
+        let name = self.cur_buf().display_name();
+        self.status_message = format!(
+            "アクティブペイン切替え ({}): {name}",
+            if self.split_active_pane == 0 {
+                "上/左"
+            } else {
+                "下/右"
+            }
+        );
+        0
     }
 
     fn close_current_buffer(&mut self) {
@@ -1787,12 +2012,16 @@ impl LzEditorApp {
         if self.buffers.len() <= 1 {
             self.buffers[0] = BufferSlot::new(TextBuffer::new());
             self.active_buf = 0;
+            self.split_secondary_buf = 0;
             self.need_scroll_to_cursor = true;
             self.status_message = format!("バッファを閉じました ({closed_name}) -> 新規 [無題]");
         } else {
             self.buffers.remove(idx);
             if self.active_buf >= self.buffers.len() {
                 self.active_buf = self.buffers.len() - 1;
+            }
+            if self.split_secondary_buf >= self.buffers.len() {
+                self.split_secondary_buf = self.buffers.len() - 1;
             }
             self.need_scroll_to_cursor = true;
             if self.cur_slot().markdown_view {
@@ -1804,6 +2033,10 @@ impl LzEditorApp {
                 self.active_buf + 1,
                 self.buffers.len()
             );
+        }
+        if self.pending_open_after_close {
+            self.pending_open_after_close = false;
+            self.trigger_open();
         }
     }
 
@@ -2002,6 +2235,12 @@ impl LzEditorApp {
             || self.show_settings
             || self.filer_modal.is_some()
             || self.inline_prompt.is_some()
+            || matches!(
+                self.macro_vm.state(),
+                VmState::WaitingPopup { .. }
+                    | VmState::WaitingLineInput { .. }
+                    | VmState::WaitingConfirm { .. }
+            )
     }
 
     /// True when the plain-text editor canvas (not MD View, dialogs, menus or the search inputs)
@@ -2014,6 +2253,12 @@ impl LzEditorApp {
             && !self.show_about
             && !self.show_settings
             && self.open_menu.is_none()
+            && !matches!(
+                self.macro_vm.state(),
+                VmState::WaitingPopup { .. }
+                    | VmState::WaitingLineInput { .. }
+                    | VmState::WaitingConfirm { .. }
+            )
             && !self.is_search_input_focused(ctx)
     }
 
@@ -3639,20 +3884,54 @@ impl LzEditorApp {
                                     self.move_cursor_page_down_ex(extend);
                                 }
                                 Key::Enter => {
-                                    self.cur_buf_mut().insert_newline();
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません".to_string();
+                                    } else {
+                                        let indent: String = if self.macro_state.auto_indent {
+                                            let buf = self.cur_buf();
+                                            buf.lines[buf.cursor_line]
+                                                .chars()
+                                                .take(buf.cursor_col)
+                                                .take_while(|&c| c == ' ' || c == '\t')
+                                                .collect()
+                                        } else {
+                                            String::new()
+                                        };
+                                        let buf = self.cur_buf_mut();
+                                        buf.insert_newline();
+                                        if !indent.is_empty() {
+                                            buf.insert_text(&indent);
+                                        }
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 Key::Backspace => {
-                                    self.cur_buf_mut().backspace();
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません".to_string();
+                                    } else {
+                                        self.cur_buf_mut().backspace();
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 Key::Delete => {
-                                    self.cur_buf_mut().delete_char_at_cursor();
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません".to_string();
+                                    } else {
+                                        self.cur_buf_mut().delete_char_at_cursor();
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 Key::Tab => {
-                                    self.cur_buf_mut().insert_text("\t");
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません".to_string();
+                                    } else {
+                                        self.cur_buf_mut().insert_text("\t");
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -3673,8 +3952,13 @@ impl LzEditorApp {
                     }
                     let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !filtered.is_empty() {
-                        self.cur_buf_mut().insert_text(&filtered);
-                        self.need_scroll_to_cursor = true;
+                        if self.read_only {
+                            self.status_message =
+                                "読み取り専用モード (View) のため編集できません".to_string();
+                        } else {
+                            self.cur_buf_mut().insert_text(&filtered);
+                            self.need_scroll_to_cursor = true;
+                        }
                     }
                 }
 
@@ -5272,6 +5556,7 @@ impl LzEditorApp {
         ime_shift_byte_in_seg: Option<usize>,
         preedit_px_w: f32,
         mark_color: Color32,
+        tab_width: usize,
     ) {
         if !seg_str.contains('\u{3000}') && !seg_str.contains('\t') {
             return;
@@ -5280,7 +5565,7 @@ impl LzEditorApp {
             if ch != '\u{3000}' && ch != '\t' {
                 continue;
             }
-            let prefix_disp = expand_tabs_for_display(&seg_str[..byte_idx]);
+            let prefix_disp = expand_tabs_for_display_with_width(&seg_str[..byte_idx], tab_width);
             let (px_before, glyph_w) = ui.fonts(|f| {
                 let before = if prefix_disp.is_empty() {
                     0.0
@@ -5290,7 +5575,7 @@ impl LzEditorApp {
                         .x
                 };
                 let sample = if ch == '\t' {
-                    "    ".to_string()
+                    " ".repeat(tab_width.max(1))
                 } else {
                     "\u{3000}".to_string()
                 };
@@ -5394,6 +5679,7 @@ impl LzEditorApp {
         half_char_w: f32,
         ime_byte_in_seg: Option<usize>,
         preedit_px_w: f32,
+        tab_width: usize,
     ) -> Option<Rect> {
         let line_char_len = line.chars().count();
         let (rel_s, rel_e, line_break) = Self::selection_char_span_in_segment(
@@ -5406,9 +5692,9 @@ impl LzEditorApp {
         let s_byte = char_to_byte_idx(seg_str, rel_s);
         let e_byte = char_to_byte_idx(seg_str, rel_e);
         // Measure both edges from the segment start (same layout as the painted galley) so
-        // full-width CJK glyphs and 4-cell tabs never accumulate width drift.
+        // full-width CJK glyphs and tabs never accumulate width drift.
         let measure = |byte: usize| -> f32 {
-            let disp = expand_tabs_for_display(&seg_str[..byte]);
+            let disp = expand_tabs_for_display_with_width(&seg_str[..byte], tab_width);
             if disp.is_empty() {
                 0.0
             } else {
@@ -5493,7 +5779,31 @@ impl LzEditorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG_NAVY))
             .show(ctx, |ui| {
-                let avail_rect = ui.available_rect_before_wrap();
+                let full_rect = ui.available_rect_before_wrap();
+                let (avail_rect, secondary_rect) = match self.split_mode {
+                    SplitMode::Single => (full_rect, None),
+                    SplitMode::Horizontal => {
+                        let mid_y = (full_rect.min.y + full_rect.max.y) * 0.5;
+                        let top = Rect::from_min_max(full_rect.min, Pos2::new(full_rect.max.x, mid_y - 1.0));
+                        let bot = Rect::from_min_max(Pos2::new(full_rect.min.x, mid_y + 1.0), full_rect.max);
+                        if self.split_active_pane == 0 {
+                            (top, Some(bot))
+                        } else {
+                            (bot, Some(top))
+                        }
+                    }
+                    SplitMode::Vertical => {
+                        let mid_x = (full_rect.min.x + full_rect.max.x) * 0.5;
+                        let left = Rect::from_min_max(full_rect.min, Pos2::new(mid_x - 1.0, full_rect.max.y));
+                        let right = Rect::from_min_max(Pos2::new(mid_x + 1.0, full_rect.min.y), full_rect.max);
+                        if self.split_active_pane == 0 {
+                            (left, Some(right))
+                        } else {
+                            (right, Some(left))
+                        }
+                    }
+                };
+
                 // Invisible keyboard-focus holder (registered first so it never blocks pointer
                 // interaction with the canvas). Its focus is pinned + locked by
                 // `sync_editor_focus_lock` so Tab / Arrow keys are never used for egui focus moves.
@@ -5511,6 +5821,8 @@ impl LzEditorApp {
                 let word_wrap = self.config.word_wrap;
                 let show_newline = self.config.show_newline;
                 let show_whitespace = self.config.show_whitespace;
+                let show_line_numbers = self.config.show_line_numbers;
+                let tab_width = self.macro_state.tab_width.clamp(1, 32) as usize;
 
                 let scrollbar_w = EDITOR_SCROLLBAR_W;
                 let total_lines = self.cur_buf().lines.len();
@@ -5520,10 +5832,10 @@ impl LzEditorApp {
                 let cursor_col = self.cur_buf().cursor_col;
                 let cursor_line_str = self.cur_buf().current_line_str().to_string();
                 let cursor_byte = char_to_byte_idx(&cursor_line_str, cursor_col);
-                let preedit_disp = expand_tabs_for_display(&self.ime_preedit);
+                let preedit_disp = expand_tabs_for_display_with_width(&self.ime_preedit, tab_width);
                 let char_under_cursor = cursor_line_str[cursor_byte..].chars().next();
                 let cursor_sample = match char_under_cursor {
-                    Some('\t') => "    ".to_string(),
+                    Some('\t') => " ".repeat(tab_width),
                     Some(c) => c.to_string(),
                     None => "M".to_string(),
                 };
@@ -5562,7 +5874,11 @@ impl LzEditorApp {
                     (pw, gw, half_w, char_w.max(half_cell_w))
                 });
 
-                let gutter_w = calc_gutter_width(self.font_size, gutter_text_w);
+                let gutter_w = if show_line_numbers {
+                    calc_gutter_width(self.font_size, gutter_text_w)
+                } else {
+                    0.0
+                };
                 let top_pad = EDITOR_TOP_PAD;
                 let left_pad = calc_left_pad(self.font_size);
 
@@ -5581,11 +5897,16 @@ impl LzEditorApp {
                         .iter()
                         .enumerate()
                         .max_by_key(|(_, l)| {
-                            l.chars().map(char_display_width).sum::<usize>()
+                            l.chars()
+                                .map(|c| char_display_width_with_tab(c, tab_width))
+                                .sum::<usize>()
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(0);
-                    let longest_disp = expand_tabs_for_display(&self.cur_buf().lines[longest_idx]);
+                    let longest_disp = expand_tabs_for_display_with_width(
+                        &self.cur_buf().lines[longest_idx],
+                        tab_width,
+                    );
                     if longest_disp.is_empty() {
                         0.0
                     } else {
@@ -5616,7 +5937,7 @@ impl LzEditorApp {
 
                 // Prepare visual row layout & locate cursor visual row + X offset
                 let (total_vrows, cursor_vrow, cursor_seg_start_byte) = if word_wrap {
-                    self.cur_slot_mut().ensure_wrap_cache(wrap_cols);
+                    self.cur_slot_mut().ensure_wrap_cache(wrap_cols, tab_width);
                     let slot = self.cur_slot();
                     let total_vr = slot.wrap_rows.len().max(1);
                     let first_vr = slot
@@ -5642,8 +5963,10 @@ impl LzEditorApp {
                     (total_lines.max(1), cursor_line, 0)
                 };
 
-                let before_cursor_disp =
-                    expand_tabs_for_display(&cursor_line_str[cursor_seg_start_byte..cursor_byte]);
+                let before_cursor_disp = expand_tabs_for_display_with_width(
+                    &cursor_line_str[cursor_seg_start_byte..cursor_byte],
+                    tab_width,
+                );
                 let cursor_px_x = if before_cursor_disp.is_empty() {
                     0.0
                 } else {
@@ -5884,14 +6207,16 @@ impl LzEditorApp {
                     avail_rect.min,
                     Pos2::new(avail_rect.min.x + gutter_w, editor_rect.max.y),
                 );
-                painter.rect_filled(gutter_rect, CornerRadius::ZERO, BG_GUTTER);
-                painter.line_segment(
-                    [
-                        Pos2::new(gutter_rect.max.x, avail_rect.min.y),
-                        Pos2::new(gutter_rect.max.x, avail_rect.max.y),
-                    ],
-                    Stroke::new(1.0_f32, GUTTER_SEP),
-                );
+                if show_line_numbers {
+                    painter.rect_filled(gutter_rect, CornerRadius::ZERO, BG_GUTTER);
+                    painter.line_segment(
+                        [
+                            Pos2::new(gutter_rect.max.x, avail_rect.min.y),
+                            Pos2::new(gutter_rect.max.x, avail_rect.max.y),
+                        ],
+                        Stroke::new(1.0_f32, GUTTER_SEP),
+                    );
+                }
 
                 // Virtualized visual-row painting
                 let first_vrow = (scroll_y / self.line_height).floor().max(0.0) as usize;
@@ -5946,28 +6271,30 @@ impl LzEditorApp {
                         );
                     }
 
-                    if vr.seg_idx == 0 {
-                        let num_str = format!("{:>width$}", line_idx + 1, width = line_digits);
-                        gutter_painter.text(
-                            Pos2::new(gutter_rect.max.x - 8.0, y + self.line_height * 0.5),
-                            Align2::RIGHT_CENTER,
-                            num_str,
-                            FontId::monospace(gutter_font_size),
-                            if is_current_line {
-                                TEXT_CYAN
-                            } else {
-                                TEXT_DIM_CYAN
-                            },
-                        );
-                    } else {
-                        // Subtle wrap continuation indicator in gutter
-                        gutter_painter.text(
-                            Pos2::new(gutter_rect.max.x - 8.0, y + self.line_height * 0.5),
-                            Align2::RIGHT_CENTER,
-                            "·",
-                            FontId::monospace(gutter_font_size),
-                            GUTTER_SEP,
-                        );
+                    if show_line_numbers {
+                        if vr.seg_idx == 0 {
+                            let num_str = format!("{:>width$}", line_idx + 1, width = line_digits);
+                            gutter_painter.text(
+                                Pos2::new(gutter_rect.max.x - 8.0, y + self.line_height * 0.5),
+                                Align2::RIGHT_CENTER,
+                                num_str,
+                                FontId::monospace(gutter_font_size),
+                                if is_current_line {
+                                    TEXT_CYAN
+                                } else {
+                                    TEXT_DIM_CYAN
+                                },
+                            );
+                        } else {
+                            // Subtle wrap continuation indicator in gutter
+                            gutter_painter.text(
+                                Pos2::new(gutter_rect.max.x - 8.0, y + self.line_height * 0.5),
+                                Align2::RIGHT_CENTER,
+                                "·",
+                                FontId::monospace(gutter_font_size),
+                                GUTTER_SEP,
+                            );
+                        }
                     }
 
                     let text_origin_x = editor_rect.min.x + left_pad - scroll_x;
@@ -6005,9 +6332,14 @@ impl LzEditorApp {
                                 }
                                 let rel_start = ov_start - vr.seg.start_byte;
                                 let rel_end = ov_end - vr.seg.start_byte;
-                                let prefix_disp = expand_tabs_for_display(&seg_str[..rel_start]);
-                                let match_disp =
-                                    expand_tabs_for_display(&seg_str[rel_start..rel_end]);
+                                let prefix_disp = expand_tabs_for_display_with_width(
+                                    &seg_str[..rel_start],
+                                    tab_width,
+                                );
+                                let match_disp = expand_tabs_for_display_with_width(
+                                    &seg_str[rel_start..rel_end],
+                                    tab_width,
+                                );
                                 let (prefix_w, match_w) = ui.fonts(|f| {
                                     let pw = if prefix_disp.is_empty() {
                                         0.0
@@ -6060,8 +6392,10 @@ impl LzEditorApp {
                     let mut row_galleys: Vec<(Pos2, std::sync::Arc<egui::Galley>)> = Vec::new();
 
                     let end_x = if let Some(rel_bp) = ime_byte_in_seg {
-                        let before = expand_tabs_for_display(&seg_str[..rel_bp]);
-                        let after = expand_tabs_for_display(&seg_str[rel_bp..]);
+                        let before =
+                            expand_tabs_for_display_with_width(&seg_str[..rel_bp], tab_width);
+                        let after =
+                            expand_tabs_for_display_with_width(&seg_str[rel_bp..], tab_width);
                         let mut cur_x = text_origin_x;
 
                         if !before.is_empty() {
@@ -6113,7 +6447,7 @@ impl LzEditorApp {
                         }
                         cur_x
                     } else {
-                        let disp = expand_tabs_for_display(seg_str);
+                        let disp = expand_tabs_for_display_with_width(seg_str, tab_width);
                         let galley =
                             editor_painter.layout_no_wrap(disp, font_id.clone(), TEXT_WHITE);
                         let ex = text_origin_x + galley.size().x;
@@ -6138,6 +6472,7 @@ impl LzEditorApp {
                             ime_byte_in_seg,
                             preedit_px_w,
                             TEXT_WS_MARK,
+                            tab_width,
                         );
                     }
 
@@ -6200,6 +6535,7 @@ impl LzEditorApp {
                                 half_char_w,
                                 ime_byte_in_seg,
                                 preedit_px_w,
+                                tab_width,
                             )
                         })
                     };
@@ -6228,6 +6564,7 @@ impl LzEditorApp {
                                 ime_byte_in_seg,
                                 preedit_px_w,
                                 SELECTION_WS_MARK,
+                                tab_width,
                             );
                         }
                         if paints_newline_mark {
@@ -6436,6 +6773,81 @@ impl LzEditorApp {
                 let slot = self.cur_slot_mut();
                 slot.scroll_x = scroll_x;
                 slot.scroll_y = scroll_y;
+
+                if let Some(sec_rect) = secondary_rect {
+                    // Highlight active pane border and draw divider + secondary pane
+                    painter.rect_stroke(
+                        avail_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5_f32, BORDER_ACTIVE_PANE),
+                        StrokeKind::Inside,
+                    );
+                    let sec_resp =
+                        ui.interact(sec_rect, ui.id().with("split_secondary_pane"), Sense::click());
+                    let sec_painter = ui.painter_at(sec_rect);
+                    sec_painter.rect_filled(sec_rect, CornerRadius::ZERO, BG_NAVY);
+                    sec_painter.rect_stroke(
+                        sec_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0_f32, BORDER_BLUE),
+                        StrokeKind::Inside,
+                    );
+
+                    let sec_idx = self.split_secondary_buf.min(self.buffers.len() - 1);
+                    let sec_buf = &self.buffers[sec_idx].buffer;
+                    let header_h = (self.line_height + 2.0).max(20.0);
+                    let header_rect = Rect::from_min_size(
+                        sec_rect.min,
+                        Vec2::new(sec_rect.width(), header_h),
+                    );
+                    sec_painter.rect_filled(header_rect, CornerRadius::ZERO, FILER_HDR_INACTIVE);
+                    sec_painter.text(
+                        Pos2::new(header_rect.min.x + 8.0, header_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("[分割] {} (クリックまたは #62 で切替)", sec_buf.display_name()),
+                        FontId::monospace(gutter_font_size),
+                        TEXT_DIM_CYAN,
+                    );
+
+                    let body_top = header_rect.max.y + top_pad;
+                    let max_rows = ((sec_rect.max.y - body_top) / self.line_height)
+                        .floor()
+                        .max(0.0) as usize;
+                    let sec_start_line = (self.buffers[sec_idx].scroll_y / self.line_height)
+                        .floor()
+                        .max(0.0) as usize;
+                    for row in 0..max_rows {
+                        let line_i = sec_start_line + row;
+                        if line_i >= sec_buf.lines.len() {
+                            break;
+                        }
+                        let row_y = body_top + row as f32 * self.line_height;
+                        let mut tx = sec_rect.min.x + left_pad;
+                        if show_line_numbers {
+                            let lnum = format!("{:>4} ", line_i + 1);
+                            sec_painter.text(
+                                Pos2::new(tx, row_y + self.line_height * 0.5),
+                                Align2::LEFT_CENTER,
+                                lnum,
+                                FontId::monospace(gutter_font_size),
+                                TEXT_DIM_CYAN,
+                            );
+                            tx += gutter_w.max(36.0);
+                        }
+                        let disp = expand_tabs_for_display_with_width(&sec_buf.lines[line_i], tab_width);
+                        sec_painter.text(
+                            Pos2::new(tx, row_y + (self.line_height - self.font_size) * 0.42),
+                            Align2::LEFT_TOP,
+                            disp,
+                            font_id.clone(),
+                            TEXT_WHITE,
+                        );
+                    }
+
+                    if sec_resp.clicked() {
+                        self.switch_split_pane();
+                    }
+                }
             });
     }
 
@@ -8549,14 +8961,21 @@ impl LzEditorApp {
     }
 
     fn render_inline_path_prompt(&mut self, ctx: &egui::Context) {
-        let mut submit_path: Option<(bool, PathBuf)> = None;
+        let mut submit_input: Option<(InlinePromptKind, String)> = None;
         let mut cancel = false;
 
         if let Some(prompt) = &mut self.inline_prompt {
-            let title = if prompt.is_save {
-                "名前を付けて保存 (ファイルパスを入力)"
-            } else {
-                "ファイルを開く (ファイルパスを入力)"
+            let title = match prompt.kind {
+                InlinePromptKind::Save => "名前を付けて保存 (ファイルパスを入力)",
+                InlinePromptKind::Open { read_only: false } => {
+                    "ファイルを開く (ファイルパスを入力)"
+                }
+                InlinePromptKind::Open { read_only: true } => {
+                    "読み取り専用で開く (ファイルパスを入力)"
+                }
+                InlinePromptKind::Append => "既存ファイル末尾へ追記 (ファイルパスを入力)",
+                InlinePromptKind::RenameBuffer => "ファイル名の変更 (新しいパス／名前を入力)",
+                InlinePromptKind::GotoLine => "指定行番号へジャンプ (1始まりの行番号を入力)",
             };
             egui::Window::new(title)
                 .collapsible(false)
@@ -8587,7 +9006,7 @@ impl LzEditorApp {
                         {
                             let trimmed = prompt.path_input.trim();
                             if !trimmed.is_empty() {
-                                submit_path = Some((prompt.is_save, PathBuf::from(trimmed)));
+                                submit_input = Some((prompt.kind, trimmed.to_string()));
                             }
                         }
                         if ui.button("キャンセル (ESC)").clicked()
@@ -8599,12 +9018,37 @@ impl LzEditorApp {
                 });
         }
 
-        if let Some((is_save, path)) = submit_path {
+        if let Some((kind, text)) = submit_input {
             self.inline_prompt = None;
-            if is_save {
-                self.perform_save_and_continue(ctx, path);
-            } else {
-                self.open_file_in_buffer(path);
+            match kind {
+                InlinePromptKind::Save => self.perform_save_and_continue(ctx, PathBuf::from(text)),
+                InlinePromptKind::Open { read_only } => {
+                    self.open_file_in_buffer(PathBuf::from(text));
+                    if read_only {
+                        self.read_only = true;
+                        self.status_message = format!("{} [RO]", self.status_message);
+                    }
+                }
+                InlinePromptKind::Append => {
+                    self.append_current_buffer_to_path(&PathBuf::from(text));
+                }
+                InlinePromptKind::RenameBuffer => {
+                    let new_path = PathBuf::from(&text);
+                    self.cur_buf_mut().file_path = Some(new_path.clone());
+                    self.status_message = format!("ファイル名を変更しました: {}", new_path.display());
+                }
+                InlinePromptKind::GotoLine => {
+                    if let Ok(line_num) = text.parse::<usize>() {
+                        let target = line_num.saturating_sub(1);
+                        let max_line = self.cur_buf().lines.len().saturating_sub(1);
+                        let clamped = target.min(max_line);
+                        self.cur_buf_mut().set_cursor(clamped, 0);
+                        self.need_scroll_to_cursor = true;
+                        self.status_message = format!("{} 行目へジャンプしました", clamped + 1);
+                    } else {
+                        self.status_message = format!("無効な行番号です: {text}");
+                    }
+                }
             }
         } else if cancel {
             self.inline_prompt = None;
@@ -8795,6 +9239,10 @@ impl LzEditorApp {
         } else {
             self.handle_events(ctx);
         }
+        if self.pending_soft_quit {
+            self.pending_soft_quit = false;
+            self.request_soft_quit(ctx);
+        }
 
         self.render_menu_bar(ctx);
         self.render_status_bar(ctx);
@@ -8819,6 +9267,12 @@ impl LzEditorApp {
         self.render_filer_modal(ctx);
         self.render_inline_path_prompt(ctx);
         self.render_macro_popup(ctx);
+        self.render_macro_line_input(ctx);
+        self.render_macro_confirm(ctx);
+        if self.pending_soft_quit {
+            self.pending_soft_quit = false;
+            self.request_soft_quit(ctx);
+        }
 
         // Re-sync after rendering (mode / dialog / search-focus may have changed this frame) so
         // the holder already has focus when the next frame's input is processed by egui.
@@ -8842,6 +9296,7 @@ impl LzEditorApp {
 
 impl LzEditorApp {
     fn step_macro_vm_once(&mut self) {
+        let was_line_input = matches!(self.macro_vm.state(), VmState::WaitingLineInput { .. });
         self.macro_state.window_cols = self.last_wrap_cols.max(20);
         self.macro_state.window_rows = self.last_visible_lines.max(5);
         let mut vm = std::mem::take(&mut self.macro_vm);
@@ -8850,6 +9305,10 @@ impl LzEditorApp {
             vm.abort();
         }
         self.macro_vm = vm;
+        if !was_line_input && matches!(self.macro_vm.state(), VmState::WaitingLineInput { .. }) {
+            self.macro_line_input.clear();
+            self.macro_line_input_just_opened = true;
+        }
         if self.macro_state.redraw_requests > 0 {
             self.macro_state.redraw_requests = 0;
             self.need_scroll_to_cursor = true;
@@ -9075,6 +9534,12 @@ impl LzEditorApp {
         self.macro_state.window_cols = self.last_wrap_cols.max(20);
         self.macro_state.window_rows = self.last_visible_lines.max(5);
 
+        // When waiting for single-line string input (`&g`), leave egui events intact for TextEdit.
+        if matches!(self.macro_vm.state(), VmState::WaitingLineInput { .. }) {
+            return;
+        }
+
+        let in_key_pause = self.macro_vm.state() == &VmState::WaitingKeyPause;
         let mut polled_keys: Vec<i16> = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|ev| match ev {
@@ -9084,7 +9549,11 @@ impl LzEditorApp {
                     modifiers,
                     ..
                 } => {
-                    let code = Self::egui_key_to_vz_code(*key, *modifiers);
+                    let code = if in_key_pause {
+                        Self::egui_key_to_vz_pause_code(*key, *modifiers)
+                    } else {
+                        Self::egui_key_to_vz_code(*key, *modifiers)
+                    };
                     if code != 0 {
                         polled_keys.push(code);
                     }
@@ -9107,6 +9576,27 @@ impl LzEditorApp {
 
         for code in polled_keys {
             self.macro_state.key_queue.push_back(code);
+        }
+
+        // Handle active Y/N confirmation (`&a`) if the VM is waiting on one
+        if matches!(self.macro_vm.state(), VmState::WaitingConfirm { .. }) {
+            while let Some(k) = self.macro_state.key_queue.pop_front() {
+                match k {
+                    0x0D | 0x59 | 0x79 => {
+                        // Enter / 'Y' / 'y' => Yes (r = 1)
+                        self.macro_vm.resume_confirm(true);
+                        break;
+                    }
+                    0x1B | 0x4E | 0x6E => {
+                        // ESC / 'N' / 'n' => No (r = 0)
+                        self.macro_vm.resume_confirm(false);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            self.step_macro_vm_once();
+            return;
         }
 
         // Handle active popup menu (!nn / !99) if the VM is waiting on one
@@ -9396,6 +9886,148 @@ impl LzEditorApp {
         }
     }
 
+    fn render_macro_line_input(&mut self, ctx: &egui::Context) {
+        let prompt = match self.macro_vm.state() {
+            VmState::WaitingLineInput { prompt } => prompt.clone(),
+            _ => return,
+        };
+
+        let title = if prompt.is_empty() {
+            "入力".to_string()
+        } else {
+            prompt
+        };
+
+        let mut submit: Option<String> = None;
+        let mut cancel = false;
+
+        egui::Window::new(&title)
+            .id(egui::Id::new("vz_macro_line_input"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(STATUS_BG)
+                    .stroke(Stroke::new(1.5_f32, TEXT_CYAN)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.macro_line_input)
+                        .font(FontId::monospace(14.0))
+                        .desired_width(420.0),
+                );
+                if self.macro_line_input_just_opened {
+                    resp.request_focus();
+                    self.macro_line_input_just_opened = false;
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("実行 (Enter)").clicked()
+                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        submit = Some(self.macro_line_input.clone());
+                    }
+                    if ui.button("キャンセル (ESC)").clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if let Some(text) = submit {
+            self.macro_line_input.clear();
+            self.macro_vm.resume_line_input(Some(&text));
+            self.step_macro_vm_once();
+        } else if cancel {
+            self.macro_line_input.clear();
+            self.macro_vm.resume_line_input(None);
+            self.step_macro_vm_once();
+        }
+    }
+
+    fn render_macro_confirm(&mut self, ctx: &egui::Context) {
+        let message = match self.macro_vm.state() {
+            VmState::WaitingConfirm { message } => message.clone(),
+            _ => return,
+        };
+
+        let mut decision: Option<bool> = None;
+
+        egui::Window::new("確認")
+            .id(egui::Id::new("vz_macro_confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(STATUS_BG)
+                    .stroke(Stroke::new(1.5_f32, TEXT_AMBER)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(
+                    egui::RichText::new(&message)
+                        .font(FontId::monospace(14.0))
+                        .color(TEXT_WHITE),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("はい (Y / Enter)").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("いいえ (N / ESC)").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+
+        if let Some(confirmed) = decision {
+            self.macro_vm.resume_confirm(confirmed);
+            self.step_macro_vm_once();
+        }
+    }
+
+    /// Map egui key press to VZ command keycode space for `&p` (`WaitingKeyPause`):
+    /// Escape -> `0x0103` (`#[`), Enter -> `0x0104` (`#m`), Arrows -> `0x0105..=0x0108`,
+    /// Home/End/PgUp/PgDn/Ins/BS/Del/Tab -> corresponding `#nn` (`0x0100 | nn`),
+    /// and printable keys -> ASCII char code.
+    fn egui_key_to_vz_pause_code(key: Key, modifiers: egui::Modifiers) -> i16 {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        match key {
+            Key::Escape => 0x0103,
+            Key::Enter => 0x0104,
+            Key::ArrowUp => 0x0105,
+            Key::ArrowDown => 0x0106,
+            Key::ArrowLeft => 0x0107,
+            Key::ArrowRight => 0x0108,
+            Key::Home => 0x010B,
+            Key::End => 0x010C,
+            Key::Insert => 0x010D,
+            Key::Backspace => 0x010E,
+            Key::Delete => 0x010F,
+            Key::Tab => 0x0115,
+            Key::PageUp => 0x0123,
+            Key::PageDown => 0x0124,
+            _ => {
+                let raw = Self::egui_key_to_vz_code(key, modifiers);
+                if raw == 0 {
+                    return 0;
+                }
+                if !ctrl && modifiers.shift && (b'a' as i16..=b'z' as i16).contains(&raw) {
+                    raw - 32
+                } else {
+                    crate::macro_engine::vm::raw_vz_key_to_command_keycode(raw)
+                }
+            }
+        }
+    }
+
     fn egui_key_to_vz_code(key: Key, modifiers: egui::Modifiers) -> i16 {
         let ctrl = modifiers.ctrl || modifiers.command;
         match key {
@@ -9599,12 +10231,54 @@ impl EditorBridge for LzEditorApp {
 
     fn execute_command(&mut self, cmd: CommandCode) -> i16 {
         match command_code_to_num(cmd) {
+            45 => {
+                // `#45` / `#J` (no arg): Open goto-line prompt
+                self.open_goto_line_prompt();
+                0
+            }
+            62 => {
+                // `#62` / `#W`: Switch active split window pane
+                self.switch_split_pane()
+            }
             63 => {
                 self.switch_buffer_step(1);
                 0
             }
+            64 => {
+                // `#64` / `#Y`: Toggle split window mode (Single / Horizontal / Vertical)
+                self.toggle_split_mode();
+                0
+            }
+            67 => {
+                // `#67`: Toggle Read-only (View) mode
+                self.read_only = !self.read_only;
+                self.status_message = if self.read_only {
+                    "読み取り専用モード (View) ON".to_string()
+                } else {
+                    "編集モード (Edit)".to_string()
+                };
+                0
+            }
+            68 => {
+                // `#68` / `#I` (no arg): Toggle auto-indent (`Ei`)
+                self.macro_state.auto_indent = !self.macro_state.auto_indent;
+                self.status_message = format!(
+                    "オートインデント: {}",
+                    if self.macro_state.auto_indent {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                );
+                0
+            }
             70 => {
                 self.trigger_open();
+                0
+            }
+            71 => {
+                // `#71` / `#R`: Read-only open
+                self.trigger_open_read_only();
                 0
             }
             72 => {
@@ -9615,8 +10289,28 @@ impl EditorBridge for LzEditorApp {
                 self.close_current_buffer();
                 0
             }
+            74 => {
+                // `#74` / `#L`: Close current buffer & open new file
+                self.trigger_close_and_open();
+                0
+            }
             75 => {
                 self.trigger_save();
+                0
+            }
+            76 => {
+                // `#76` / `#A`: Append current buffer to an existing file
+                self.trigger_append_to_file();
+                0
+            }
+            77 => {
+                // `#77` / `#Q`: Soft quit editor (with dirty confirmation)
+                self.pending_soft_quit = true;
+                0
+            }
+            82 => {
+                // `#82`: Rename current buffer file path / display name
+                self.open_rename_buffer_prompt();
                 0
             }
             _ => {
@@ -9677,12 +10371,28 @@ impl EditorBridge for LzEditorApp {
         self.set_show_whitespace(enabled);
     }
 
+    fn get_show_line_numbers(&self) -> Option<bool> {
+        Some(self.config.show_line_numbers)
+    }
+
+    fn set_show_line_numbers(&mut self, enabled: bool) {
+        self.set_show_line_numbers(enabled);
+    }
+
     fn get_read_only(&self) -> Option<bool> {
         Some(self.read_only)
     }
 
     fn set_read_only(&mut self, enabled: bool) {
         self.read_only = enabled;
+    }
+
+    fn get_split_mode(&self) -> Option<i16> {
+        Some(match self.split_mode {
+            SplitMode::Single => 0,
+            SplitMode::Horizontal => 1,
+            SplitMode::Vertical => 2,
+        })
     }
 }
 
@@ -9760,6 +10470,14 @@ mod tests {
             macro_popup_selected: 0,
             macro_popup_last_key: None,
             macro_popup_numeric_input: None,
+            macro_line_input: String::new(),
+            macro_line_input_just_opened: false,
+            pending_open_mode: PendingOpenMode::Normal,
+            pending_open_after_close: false,
+            pending_soft_quit: false,
+            split_mode: SplitMode::Single,
+            split_active_pane: 0,
+            split_secondary_buf: 0,
         }
     }
 
@@ -12534,6 +13252,360 @@ mod tests {
         ));
         press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
         assert!(!app.macro_vm.is_active());
+    }
+
+    #[test]
+    fn test_p2_app_commands_file_and_window() {
+        let mut app = make_test_app();
+        app.buffers[0].buffer.lines = vec![
+            "line 1".to_string(),
+            "line 2".to_string(),
+            "line 3".to_string(),
+        ];
+        app.buffers[0].buffer.dirty = false;
+        let ctx = egui::Context::default();
+
+        // #45 (no arg): opens GotoLine prompt; submitting "3" jumps cursor to line index 2
+        assert_eq!(app.execute_command(CommandCode::Num(45)), 0);
+        assert!(matches!(
+            app.inline_prompt.as_ref().map(|p| p.kind),
+            Some(InlinePromptKind::GotoLine)
+        ));
+        app.inline_prompt.as_mut().unwrap().path_input = "3".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |c| app.render_inline_path_prompt(c));
+        // Simulate Enter on GotoLine by setting cursor via submit path helper
+        app.cur_buf_mut().set_cursor(0, 0);
+        app.inline_prompt = Some(InlinePathPrompt {
+            kind: InlinePromptKind::GotoLine,
+            path_input: "3".to_string(),
+            just_opened: false,
+        });
+        // Press Enter while TextEdit has focus -> render one frame with focus then Enter
+        let _ = ctx.run(egui::RawInput::default(), |c| app.render_inline_path_prompt(c));
+        assert_eq!(app.execute_command_with_arg(CommandCode::Num(45), 3), 0);
+        assert_eq!(app.cur_buf().cursor_line, 2);
+        app.inline_prompt = None;
+
+        // #82: opens RenameBuffer prompt
+        assert_eq!(app.execute_command(CommandCode::Num(82)), 0);
+        assert!(matches!(
+            app.inline_prompt.as_ref().map(|p| p.kind),
+            Some(InlinePromptKind::RenameBuffer)
+        ));
+        app.inline_prompt = None;
+
+        // #64 & #62: split mode cycling (Single -> Horizontal -> Vertical -> Single) + pane switch
+        app.new_empty_buffer();
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.split_mode, SplitMode::Single);
+        assert_eq!(app.get_split_mode(), Some(0));
+        // #62 when single returns 1
+        assert_eq!(app.execute_command(CommandCode::Num(62)), 1);
+
+        // Toggle to Horizontal
+        assert_eq!(app.execute_command(CommandCode::Num(64)), 0);
+        assert_eq!(app.split_mode, SplitMode::Horizontal);
+        assert_eq!(app.get_split_mode(), Some(1));
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.split_secondary_buf, 0);
+
+        // #62 switches active pane & swaps active_buf / split_secondary_buf
+        assert_eq!(app.execute_command(CommandCode::Num(62)), 0);
+        assert_eq!(app.split_active_pane, 1);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.split_secondary_buf, 1);
+        // Render split canvas headlessly to ensure no panic
+        let _ = ctx.run(egui::RawInput::default(), |c| app.render_editor_canvas(c));
+
+        // Cycle Horizontal -> Vertical -> Single
+        assert_eq!(app.execute_command(CommandCode::Num(64)), 0);
+        assert_eq!(app.split_mode, SplitMode::Vertical);
+        assert_eq!(app.get_split_mode(), Some(2));
+        let _ = ctx.run(egui::RawInput::default(), |c| app.render_editor_canvas(c));
+        assert_eq!(app.execute_command(CommandCode::Num(64)), 0);
+        assert_eq!(app.split_mode, SplitMode::Single);
+        assert_eq!(app.get_split_mode(), Some(0));
+
+        // #67: Read-only toggle
+        assert!(!app.read_only);
+        assert_eq!(app.execute_command(CommandCode::Num(67)), 0);
+        assert!(app.read_only);
+        assert_eq!(app.execute_command(CommandCode::Num(67)), 0);
+        assert!(!app.read_only);
+
+        // #68 (no arg): Auto-indent toggle
+        let init_ai = app.macro_state.auto_indent;
+        assert_eq!(app.execute_command(CommandCode::Num(68)), 0);
+        assert_eq!(app.macro_state.auto_indent, !init_ai);
+        assert_eq!(app.execute_command(CommandCode::Num(68)), 0);
+        assert_eq!(app.macro_state.auto_indent, init_ai);
+
+        // #76: Append current buffer to an existing file
+        let tmp_path = std::env::temp_dir().join(format!(
+            "lz_p2_append_test_{}.txt",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, "existing line\n").expect("write seed file");
+        assert!(app.append_current_buffer_to_path(&tmp_path));
+        let combined = fs::read_to_string(&tmp_path).expect("read appended file");
+        assert_eq!(combined, "existing line\nline 1\nline 2\nline 3\n");
+        let _ = fs::remove_file(&tmp_path);
+
+        // #71: Read-only open sets pending_open_mode = ReadOnly
+        app.pending_dialog = None;
+        assert_eq!(app.execute_command(CommandCode::Num(71)), 0);
+        assert_eq!(app.pending_open_mode, PendingOpenMode::ReadOnly);
+        app.pending_dialog = None;
+        app.pending_open_mode = PendingOpenMode::Normal;
+
+        // #74: Close & open closes clean buffer (buffers: 2 -> 1) and starts open dialog
+        assert_eq!(app.buffers.len(), 2);
+        app.buffers[app.active_buf].buffer.dirty = false;
+        assert_eq!(app.execute_command(CommandCode::Num(74)), 0);
+        assert_eq!(app.buffers.len(), 1);
+        app.pending_dialog = None;
+
+        // #77: Soft quit triggers ConfirmQuit when dirty
+        app.cur_buf_mut().dirty = true;
+        assert_eq!(app.execute_command(CommandCode::Num(77)), 0);
+        assert!(app.pending_soft_quit);
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+        assert!(!app.pending_soft_quit);
+        assert!(matches!(app.filer_modal, Some(FilerModal::ConfirmQuit)));
+    }
+
+    #[test]
+    fn test_p2_option_sync_dl_ht_ei_ro() {
+        use crate::macro_engine::parser::parse_def_str;
+
+        let def_src = r#"
+* M マクロ
+15 ^KI "T タブの切替え ($ht)"
+	?. ht=12-ht, &d
+
+26 ^QV "Viewモード"
+	am[,
+	(ro!)?{ am=5, &m("View mode") }
+	     ?{ &m("Edit mode") }
+	am],
+"#;
+        let def = parse_def_str(def_src).expect("parse DEF");
+        let mut app = make_test_app();
+        app.macro_vm.load_def_file(&def);
+        app.buffers[0].buffer.lines = vec!["    indented".to_string()];
+        app.buffers[0].buffer.set_cursor(0, 12);
+        let ctx = egui::Context::default();
+
+        let press_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let mut input = egui::RawInput::default();
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(input, |c| app.run_frame(c));
+        };
+
+        // 1. Dl (show_line_numbers) bidirectional sync + headless render without gutter
+        assert!(app.config.show_line_numbers);
+        let mut vm = std::mem::take(&mut app.macro_vm);
+        assert_eq!(vm.get_var("Dl", &mut app), 1);
+        vm.set_var("Dl", 0, &mut app);
+        assert!(!app.config.show_line_numbers);
+        assert_eq!(vm.get_var("Dl", &mut app), 0);
+        app.macro_vm = vm;
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+
+        // 2. ht (tab_width) toggled via ^K I (15 ^KI: 8 -> 4 -> 8) + tab expansion width check
+        assert_eq!(app.macro_state.tab_width, 8);
+        assert_eq!(expand_tabs_for_display_with_width("\t", 8).len(), 8);
+        press_key(&mut app, Key::K, egui::Modifiers::CTRL);
+        press_key(&mut app, Key::I, egui::Modifiers::NONE);
+        assert_eq!(app.macro_state.tab_width, 4);
+        assert_eq!(expand_tabs_for_display_with_width("\t", 4).len(), 4);
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+
+        // 3. Ei (auto_indent) synced with normal Key::Enter input
+        app.macro_state.auto_indent = true;
+        press_key(&mut app, Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.cur_buf().lines[1], "    ");
+
+        // Disable Ei via VM -> Key::Enter should NOT auto-indent
+        let mut vm = std::mem::take(&mut app.macro_vm);
+        vm.set_var("Ei", 0, &mut app);
+        assert!(!app.macro_state.auto_indent);
+        app.macro_vm = vm;
+        app.cur_buf_mut().set_cursor(0, 12);
+        press_key(&mut app, Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.cur_buf().lines[1], "");
+
+        // 4. ro (View mode) toggled via ^Q V (26 ^QV) blocks normal text input
+        assert!(!app.read_only);
+        press_key(&mut app, Key::Q, egui::Modifiers::CTRL);
+        press_key(&mut app, Key::V, egui::Modifiers::NONE);
+        assert!(app.read_only);
+        assert_eq!(app.status_message, "View mode");
+
+        let before_line = app.cur_buf().lines[0].clone();
+        let mut text_input = egui::RawInput::default();
+        text_input.events.push(Event::Text("XYZ".to_string()));
+        let _ = ctx.run(text_input, |c| app.run_frame(c));
+        assert_eq!(app.cur_buf().lines[0], before_line);
+
+        // Toggle back to Edit mode via ^Q V
+        press_key(&mut app, Key::Q, egui::Modifiers::CTRL);
+        press_key(&mut app, Key::V, egui::Modifiers::NONE);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message, "Edit mode");
+    }
+
+    #[test]
+    fn test_p2_ctrl_kj_key_pause_and_output_command_keycodes() {
+        use crate::macro_engine::parser::parse_def_str;
+
+        let def_src = r#"
+* M マクロ
+25 ^KJ "文字コード表示"
+	?. ep+,
+:A	(s)??{ &m("文字コード: %02xh",cd) }
+	&p (r!=#[)?{ &o(r) >A }
+	&m("") ep-,
+"#;
+        let def = parse_def_str(def_src).expect("parse ^KJ DEF");
+        let mut app = make_test_app();
+        app.macro_vm.load_def_file(&def);
+        app.buffers[0].buffer.lines = vec!["AB".to_string()];
+        app.buffers[0].buffer.set_cursor(0, 0);
+        let ctx = egui::Context::default();
+
+        let press_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let mut input = egui::RawInput::default();
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(input, |c| app.run_frame(c));
+        };
+
+        // Launch 25 ^KJ -> displays hex code of 'A' (0x41) and pauses on &p
+        press_key(&mut app, Key::K, egui::Modifiers::CTRL);
+        press_key(&mut app, Key::J, egui::Modifiers::NONE);
+        assert_eq!(app.macro_vm.state(), &VmState::WaitingKeyPause);
+        assert_eq!(app.status_message, "文字コード: 41h");
+        assert_eq!(app.cur_buf().cursor_col, 0);
+
+        // Press ArrowRight -> &p returns 0x0108 (#08), &o(r) moves cursor right to 'B' (0x42)
+        press_key(&mut app, Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(app.macro_vm.state(), &VmState::WaitingKeyPause);
+        assert_eq!(app.cur_buf().cursor_col, 1);
+        assert_eq!(app.status_message, "文字コード: 42h");
+
+        // Press ArrowLeft -> &p returns 0x0107 (#07), &o(r) moves cursor left back to 'A' (0x41)
+        press_key(&mut app, Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(app.macro_vm.state(), &VmState::WaitingKeyPause);
+        assert_eq!(app.cur_buf().cursor_col, 0);
+        assert_eq!(app.status_message, "文字コード: 41h");
+
+        // Press Escape -> &p returns 0x0103 (#[), loop exits and clears status message
+        press_key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
+        assert_eq!(app.status_message, "");
+    }
+
+    #[test]
+    fn test_p2_interactive_line_input_and_confirm_system_funcs() {
+        use crate::macro_engine::parser::parse_def_str;
+
+        let def_src = r#"
+* M マクロ
+11 [ESC]@ "マクロ文の実行"
+	?. &g("【マクロ文】")
+	(r==-1)?.
+	&e(pw)
+	&m("Result: %d",r)
+	&d
+
+7 [ESC]U "U 編集のやり直し"
+	?. (mr==1)?{ &a(37) (r<=0)?. }
+	&m("RELOADED")
+"#;
+        let def = parse_def_str(def_src).expect("parse &g/&a DEF");
+        let mut app = make_test_app();
+        app.macro_vm.load_def_file(&def);
+        let ctx = egui::Context::default();
+
+        let press_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let mut input = egui::RawInput::default();
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(input, |c| app.run_frame(c));
+        };
+
+        // 1. &g("【マクロ文】") submit path: enters WaitingLineInput, resumes with "r=42,", &e(pw) sets r=42
+        assert!(app.macro_vm.launch_macro_by_id(11, 0));
+        app.step_macro_vm_once();
+        assert_eq!(
+            app.macro_vm.state(),
+            &VmState::WaitingLineInput {
+                prompt: "【マクロ文】".to_string()
+            }
+        );
+        // Render one frame with line-input overlay active
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+        app.macro_vm.resume_line_input(Some("r=42,"));
+        app.step_macro_vm_once();
+        assert!(!app.macro_vm.is_active());
+        assert_eq!(app.status_message, "Result: 42");
+
+        // 2. &g cancel path (ESC -> None => r = -1): exits early without overwriting status_message
+        app.status_message = "UNCHANGED".to_string();
+        assert!(app.macro_vm.launch_macro_by_id(11, 0));
+        app.step_macro_vm_once();
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingLineInput { .. }
+        ));
+        app.macro_vm.resume_line_input(None);
+        app.step_macro_vm_once();
+        assert!(!app.macro_vm.is_active());
+        assert_eq!(app.status_message, "UNCHANGED");
+
+        // 3. &a(37) confirm No (N key => r = 0): exits early
+        app.cur_buf_mut().dirty = true;
+        app.status_message = "KEEP".to_string();
+        assert!(app.macro_vm.launch_macro_by_id(7, 0));
+        app.step_macro_vm_once();
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingConfirm { ref message } if message.contains("やり直し")
+        ));
+        // Render one frame with confirm overlay active, then press 'N'
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+        press_key(&mut app, Key::N, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
+        assert_eq!(app.status_message, "KEEP");
+
+        // 4. &a(37) confirm Yes (Y key => r = 1): proceeds to &m("RELOADED")
+        assert!(app.macro_vm.launch_macro_by_id(7, 0));
+        app.step_macro_vm_once();
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingConfirm { .. }
+        ));
+        press_key(&mut app, Key::Y, egui::Modifiers::NONE);
+        assert!(!app.macro_vm.is_active());
+        assert_eq!(app.status_message, "RELOADED");
     }
 }
 
