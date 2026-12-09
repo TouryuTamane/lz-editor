@@ -1068,6 +1068,12 @@ pub trait EditorBridge {
     }
     fn set_show_line_numbers(&mut self, _enabled: bool) {}
 
+    /// Optional host editor display option `De` (show `[EOF]` marker).
+    fn get_show_eof(&self) -> Option<bool> {
+        None
+    }
+    fn set_show_eof(&mut self, _enabled: bool) {}
+
     /// Optional host editor read-only / view mode flag `ro`.
     fn get_read_only(&self) -> Option<bool> {
         None

@@ -2,8 +2,9 @@
 //! for VZ-compatible macros (`* M`) and pop-up menus (`* P`).
 
 use crate::macro_engine::ast::{
-    AssignOp, AssignTarget, BinaryOp, DefFile, Expr, MacroDef, MacroKind, PopupItemAction,
-    PopupMenu, PopupMenuItem, Stmt, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, CommandKeyDef, DefFile, DefOption, DefOptionValue, Expr,
+    FunctionKeyLabels, MacroDef, MacroKind, PopupItemAction, PopupMenu, PopupMenuItem, Stmt,
+    UnaryOp,
 };
 use crate::macro_engine::token::{LexError, Lexer, Span, Token, TokenKind};
 use std::fmt;
@@ -190,8 +191,11 @@ pub fn parse_def_bytes(bytes: &[u8]) -> Result<DefFile, ParseError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DefSectionKind {
     Preamble,
+    CommandKey,
+    FunctionKey,
     Macro,
     PopupMenu,
+    Option,
     Other,
     EndOfFile,
 }
@@ -203,8 +207,11 @@ fn classify_section_header(after_star: &str) -> DefSectionKind {
         return DefSectionKind::EndOfFile;
     }
     match trimmed.chars().next() {
+        Some('C' | 'c') => DefSectionKind::CommandKey,
+        Some('F' | 'f') => DefSectionKind::FunctionKey,
         Some('M' | 'm') => DefSectionKind::Macro,
         Some('P' | 'p') => DefSectionKind::PopupMenu,
+        Some('O' | 'o') => DefSectionKind::Option,
         _ => DefSectionKind::Other,
     }
 }
@@ -231,18 +238,33 @@ fn classify_indented_section_header(line: &str) -> Option<DefSectionKind> {
         || rest == "P"
     {
         Some(DefSectionKind::PopupMenu)
+    } else if upper.starts_with("COMMAND")
+        || rest.starts_with("C ")
+        || rest.starts_with("C\t")
+        || rest == "C"
+    {
+        Some(DefSectionKind::CommandKey)
+    } else if upper.starts_with("FUNCTION")
+        || rest.starts_with("F ")
+        || rest.starts_with("F\t")
+        || rest == "F"
+    {
+        Some(DefSectionKind::FunctionKey)
     } else if upper.starts_with("OPTION")
-        || upper.starts_with("COMMAND")
-        || upper.starts_with("SYSTEM")
+        || rest.starts_with("O ")
+        || rest.starts_with("O\t")
+        || rest == "O"
+    {
+        Some(DefSectionKind::Option)
+    } else if upper.starts_with("SYSTEM")
         || upper.starts_with("ALIAS")
         || upper.starts_with("HISTORY")
         || upper.starts_with("ELSE")
-        || upper.starts_with("FUNCTION")
         || upper.starts_with("TEXT")
         || matches!(
             rest.as_bytes(),
-            [b'O' | b'C' | b'S' | b'A' | b'H' | b'E' | b'F' | b'T', b' ' | b'\t', ..]
-                | [b'O' | b'C' | b'S' | b'A' | b'H' | b'E' | b'F' | b'T']
+            [b'S' | b'A' | b'H' | b'E' | b'T', b' ' | b'\t', ..]
+                | [b'S' | b'A' | b'H' | b'E' | b'T']
         )
     {
         Some(DefSectionKind::Other)
@@ -319,6 +341,15 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
      -> Result<(), ParseError> {
         if !buf.is_empty() {
             match kind {
+                DefSectionKind::CommandKey => {
+                    let mut parsed = parse_command_key_lines(buf);
+                    out.command_keys.append(&mut parsed);
+                }
+                DefSectionKind::FunctionKey => {
+                    if let Some(fkeys) = parse_function_key_lines(buf) {
+                        out.function_keys = Some(fkeys);
+                    }
+                }
                 DefSectionKind::Macro => {
                     let mut parsed = parse_macro_lines(buf)?;
                     for m in &mut parsed {
@@ -332,6 +363,10 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
                         menu.scope_id = scope_id;
                     }
                     out.menus.append(&mut parsed);
+                }
+                DefSectionKind::Option => {
+                    let mut parsed = parse_option_lines(buf);
+                    out.options.append(&mut parsed);
                 }
                 _ => {}
             }
@@ -362,8 +397,17 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
             }
         }
 
-        if matches!(current_kind, DefSectionKind::Macro | DefSectionKind::PopupMenu) {
-            in_str_cont = update_string_continuation_state(line, in_str_cont);
+        if matches!(
+            current_kind,
+            DefSectionKind::CommandKey
+                | DefSectionKind::FunctionKey
+                | DefSectionKind::Macro
+                | DefSectionKind::PopupMenu
+                | DefSectionKind::Option
+        ) {
+            if matches!(current_kind, DefSectionKind::Macro | DefSectionKind::PopupMenu) {
+                in_str_cont = update_string_continuation_state(line, in_str_cont);
+            }
             section_lines.push((line_no, line));
         }
     }
@@ -373,6 +417,156 @@ pub fn parse_def_str(input: &str) -> Result<DefFile, ParseError> {
     }
 
     Ok(def_file)
+}
+
+/// Parse `* C` (`* Command key`) lines into [`CommandKeyDef`] entries.
+fn parse_command_key_lines(lines: &[(usize, &str)]) -> Vec<CommandKeyDef> {
+    let mut out = Vec::new();
+    for &(_, raw_line) in lines {
+        let trimmed = raw_line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        // First token must be command number 0..=99
+        let digit_end = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_end == 0 {
+            continue;
+        }
+        let Ok(cmd_num) = trimmed[..digit_end].parse::<u8>() else {
+            continue;
+        };
+        let rest = &trimmed[digit_end..];
+        if !rest.is_empty() && !rest.starts_with([' ', '\t', ':']) {
+            continue;
+        }
+
+        // Split into keys (before `:`) and optional label (after `:`), stopping at `;` comments.
+        let (keys_part, label) = if let Some(colon_pos) = find_uncommented_colon(rest) {
+            let before = strip_line_comment(&rest[..colon_pos]);
+            let after = strip_line_comment(&rest[colon_pos + 1..]).trim();
+            let lbl = if after.is_empty() {
+                None
+            } else {
+                Some(after.to_string())
+            };
+            (before, lbl)
+        } else {
+            (strip_line_comment(rest), None)
+        };
+
+        let keys: Vec<String> = keys_part
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+
+        out.push(CommandKeyDef {
+            cmd_num,
+            keys,
+            label,
+        });
+    }
+    out
+}
+
+fn find_uncommented_colon(s: &str) -> Option<usize> {
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            ';' => return None,
+            ':' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_line_comment(s: &str) -> &str {
+    match s.find(';') {
+        Some(pos) => &s[..pos],
+        None => s,
+    }
+}
+
+/// Parse `* F` (`* Function key`) lines into [`FunctionKeyLabels`] (normal row 1, shifted row 2).
+fn parse_function_key_lines(lines: &[(usize, &str)]) -> Option<FunctionKeyLabels> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for &(_, raw_line) in lines {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let mut labels = Vec::new();
+        let mut chars = trimmed.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == ';' {
+                break;
+            }
+            if c == '"' {
+                let mut s = String::new();
+                while let Some(sc) = chars.next() {
+                    if sc == '"' {
+                        break;
+                    } else if sc == '$' {
+                        if let Some(&next) = chars.peek() {
+                            if next == '"' || next == '$' {
+                                s.push(chars.next().unwrap());
+                                continue;
+                            }
+                        }
+                        s.push(sc);
+                    } else {
+                        s.push(sc);
+                    }
+                }
+                labels.push(s);
+            }
+        }
+        if !labels.is_empty() {
+            rows.push(labels);
+        }
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    let normal = rows.first().cloned().unwrap_or_default();
+    let shifted = rows.get(1).cloned().unwrap_or_default();
+    Some(FunctionKeyLabels { normal, shifted })
+}
+
+/// Parse `* O` (`* Option`) lines into [`DefOption`] entries (e.g. `Dl-`, `Dc+`, `Ta8`, `WD80`, `EM`).
+fn parse_option_lines(lines: &[(usize, &str)]) -> Vec<DefOption> {
+    let mut out = Vec::new();
+    for &(_, raw_line) in lines {
+        let code = strip_line_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        for tok in code.split_whitespace() {
+            let bytes = tok.as_bytes();
+            if bytes.len() < 2
+                || !bytes[0].is_ascii_alphabetic()
+                || !bytes[1].is_ascii_alphabetic()
+            {
+                continue;
+            }
+            let name = tok[..2].to_string();
+            let tail = &tok[2..];
+            let value = if tail.is_empty() || tail == "+" {
+                DefOptionValue::Flag(true)
+            } else if tail == "-" {
+                DefOptionValue::Flag(false)
+            } else if let Ok(n) = tail.parse::<i16>() {
+                DefOptionValue::Number(n)
+            } else {
+                continue;
+            };
+            out.push(DefOption { name, value });
+        }
+    }
+    out
 }
 
 /// Parse the body of a `* M` (`* Macro`) section directly into a list of [`MacroDef`]s.

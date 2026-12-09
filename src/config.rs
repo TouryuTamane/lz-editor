@@ -149,6 +149,7 @@ pub struct AppConfig {
     pub show_line_numbers: bool,
     pub word_wrap: bool,
     pub resident_mode: bool,
+    pub def_files: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -162,6 +163,7 @@ impl Default for AppConfig {
             show_line_numbers: DEFAULT_SHOW_LINE_NUMBERS,
             word_wrap: DEFAULT_WORD_WRAP,
             resident_mode: DEFAULT_RESIDENT_MODE,
+            def_files: Vec::new(),
         }
     }
 }
@@ -171,20 +173,45 @@ impl AppConfig {
         self.base_font_size = sanitize_font_size(self.base_font_size);
         self.window_cols = self.window_cols.clamp(MIN_WINDOW_COLS, MAX_WINDOW_COLS);
         self.window_rows = self.window_rows.clamp(MIN_WINDOW_ROWS, MAX_WINDOW_ROWS);
+        self.def_files.retain(|p| !p.trim().is_empty());
+    }
+
+    pub fn config_dir() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("lz-editor"));
+            }
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("lz-editor"))
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return Some(PathBuf::from(xdg).join("lz-editor").join("config.toml"));
+        Self::config_dir().map(|dir| dir.join("config.toml"))
+    }
+
+    /// Resolve a `.def` path from `config.toml`, expanding leading `~/` and falling back to
+    /// `config_dir` for relative paths when not found relative to the current directory.
+    pub fn resolve_def_path(raw: &str, config_dir: Option<&Path>) -> PathBuf {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home).join(rest);
             }
         }
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("lz-editor")
-                .join("config.toml")
-        })
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() || path.exists() {
+            return path;
+        }
+        if let Some(dir) = config_dir {
+            let candidate = dir.join(&path);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        path
     }
 
     pub fn display_path(path: Option<&Path>) -> String {
@@ -236,7 +263,7 @@ impl AppConfig {
     pub fn to_toml(&self) -> String {
         let mut s = self.clone();
         s.sanitize();
-        format!(
+        let mut out = format!(
             "# LZ Editor configuration file\n\
              \n\
              [editor]\n\
@@ -258,7 +285,16 @@ impl AppConfig {
             s.resident_mode,
             s.window_cols,
             s.window_rows
-        )
+        );
+        if !s.def_files.is_empty() {
+            let formatted: Vec<String> = s
+                .def_files
+                .iter()
+                .map(|p| format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            out.push_str(&format!("\n[macro]\ndef_files = [{}]\n", formatted.join(", ")));
+        }
+        out
     }
 
     pub fn from_toml(input: &str) -> Self {
@@ -321,6 +357,18 @@ impl AppConfig {
                         cfg.window_rows = v;
                     }
                 }
+                ("" | "editor" | "macro" | "vz", "def_files") => {
+                    if let Some(items) = parse_toml_string_array(val) {
+                        cfg.def_files = items;
+                    } else if let Some(single) = parse_toml_string_literal(val) {
+                        cfg.def_files = vec![single];
+                    }
+                }
+                ("" | "editor" | "macro" | "vz", "def_file") => {
+                    if let Some(single) = parse_toml_string_literal(val) {
+                        cfg.def_files.push(single);
+                    }
+                }
                 _ => {}
             }
         }
@@ -328,6 +376,87 @@ impl AppConfig {
         cfg.sanitize();
         cfg
     }
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Some(s[1..s.len() - 1].to_string());
+    }
+    None
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let s = raw.trim();
+    if !(s.starts_with('[') && s.ends_with(']')) {
+        return None;
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            ',' if !in_double && !in_single => {
+                if let Some(parsed) = parse_toml_string_literal(&cur) {
+                    items.push(parsed);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        if let Some(parsed) = parse_toml_string_literal(&cur) {
+            items.push(parsed);
+        }
+    }
+    Some(items)
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -440,6 +569,10 @@ mod tests {
             show_line_numbers: false,
             word_wrap: true,
             resident_mode: true,
+            def_files: vec![
+                "~/.config/lz-editor/VZ.DEF".to_string(),
+                "/opt/vz/CUSTOM.DEF".to_string(),
+            ],
         };
         custom.save_to_path(&path).expect("save_to_path should succeed");
         assert!(path.exists());
@@ -448,6 +581,29 @@ mod tests {
         assert_eq!(loaded, custom);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_def_files_parse_and_resolve() {
+        let toml = r#"
+[macro]
+def_files = ["VZ.DEF", '~/extra.def']
+def_file = "/abs/third.def"
+"#;
+        let cfg = AppConfig::from_toml(toml);
+        assert_eq!(
+            cfg.def_files,
+            vec!["VZ.DEF", "~/extra.def", "/abs/third.def"]
+        );
+
+        // Relative path resolves inside config_dir when present there
+        let tmp = std::env::temp_dir().join(format!("lz_editor_def_res_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let in_cfg_dir = tmp.join("CUSTOM_ONLY_IN_CFG.DEF");
+        fs::write(&in_cfg_dir, "* C\n").expect("write dummy def");
+        let resolved = AppConfig::resolve_def_path("CUSTOM_ONLY_IN_CFG.DEF", Some(&tmp));
+        assert_eq!(resolved, in_cfg_dir);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

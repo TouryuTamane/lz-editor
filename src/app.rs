@@ -488,6 +488,7 @@ pub struct LzEditorApp {
     split_mode: SplitMode,
     split_active_pane: usize,
     split_secondary_buf: usize,
+    show_eof: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -503,6 +504,47 @@ pub struct GuiChildOptions {
 }
 
 const RAISE_PULSE_FRAMES: u8 = 3;
+
+/// Resolve default `.def` file paths when CLI `-d` is omitted:
+/// 1. Paths configured in `config.toml` (`def_files` / `def_file`), if any exist.
+/// 2. `./VZ.DEF` in the current working directory, if present.
+/// 3. `~/.config/lz-editor/VZ.DEF` (or `$XDG_CONFIG_HOME/lz-editor/VZ.DEF`, fallback `vz.def`).
+fn resolve_default_def_paths(
+    config: &AppConfig,
+    config_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    if !config.def_files.is_empty() {
+        let mut resolved = Vec::new();
+        for raw in &config.def_files {
+            let candidate = AppConfig::resolve_def_path(raw, config_dir);
+            if candidate.exists() {
+                resolved.push(candidate);
+            }
+        }
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+
+    if let Some(dir) = cwd {
+        let local = dir.join("VZ.DEF");
+        if local.exists() {
+            return vec![local];
+        }
+    }
+
+    if let Some(dir) = config_dir {
+        for name in ["VZ.DEF", "vz.def"] {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return vec![candidate];
+            }
+        }
+    }
+
+    Vec::new()
+}
 
 impl LzEditorApp {
     pub fn new(
@@ -605,6 +647,7 @@ impl LzEditorApp {
             split_mode: SplitMode::Single,
             split_active_pane: 0,
             split_secondary_buf: 0,
+            show_eof: true,
         };
 
         let mut restored_session = false;
@@ -655,22 +698,36 @@ impl LzEditorApp {
         app.macro_state.window_cols = initial_cols.max(20);
         app.macro_state.window_rows = initial_rows.max(5);
 
-        let mut loaded_any_def = false;
-        for def_path in &child_opts.def_files {
-            match parse_def_file(def_path) {
-                Ok(def) => {
-                    app.macro_vm.load_def_file(&def);
-                    loaded_any_def = true;
-                }
-                Err(err) => {
-                    app.status_message = format!("DEF読込エラー ({}): {}", def_path.display(), err);
+        if !child_opts.def_files.is_empty() {
+            for def_path in &child_opts.def_files {
+                match parse_def_file(def_path) {
+                    Ok(def) => {
+                        app.load_def_file_and_sync(&def);
+                        if child_opts.read_only {
+                            app.read_only = true;
+                        }
+                    }
+                    Err(err) => {
+                        app.status_message =
+                            format!("DEF読込エラー ({}): {}", def_path.display(), err);
+                    }
                 }
             }
-        }
-        if !loaded_any_def {
-            let default_def = PathBuf::from("VZ.DEF");
-            if default_def.exists() {
-                if let Ok(def) = parse_def_file(&default_def) {
+        } else {
+            let config_dir = app
+                .config_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+                .or_else(AppConfig::config_dir);
+            let cwd = std::env::current_dir().ok();
+            let default_defs = resolve_default_def_paths(
+                &app.config,
+                config_dir.as_deref(),
+                cwd.as_deref(),
+            );
+            for def_path in default_defs {
+                if let Ok(def) = parse_def_file(&def_path) {
                     app.macro_vm.load_def_file(&def);
                 }
             }
@@ -1828,7 +1885,9 @@ impl LzEditorApp {
 
     fn append_current_buffer_to_path(&mut self, path: &Path) -> bool {
         use std::io::Write;
-        let text = self.cur_buf().lines.join("\n");
+        let line_ending = self.cur_buf().line_ending;
+        let text = self.cur_buf().lines.join(line_ending);
+        let encoded = self.cur_buf().encode_text(&text);
         let existing_needs_newline = fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
             && fs::read(path)
                 .map(|b| !b.is_empty() && !b.ends_with(b"\n"))
@@ -1836,13 +1895,13 @@ impl LzEditorApp {
         match fs::OpenOptions::new().create(true).append(true).open(path) {
             Ok(mut file) => {
                 let mut ok = true;
-                if existing_needs_newline && file.write_all(b"\n").is_err() {
+                if existing_needs_newline && file.write_all(line_ending.as_bytes()).is_err() {
                     ok = false;
                 }
-                if ok && file.write_all(text.as_bytes()).is_err() {
+                if ok && file.write_all(&encoded).is_err() {
                     ok = false;
                 }
-                if ok && !text.ends_with('\n') && file.write_all(b"\n").is_err() {
+                if ok && !text.ends_with('\n') && file.write_all(line_ending.as_bytes()).is_err() {
                     ok = false;
                 }
                 if ok {
@@ -4901,6 +4960,81 @@ impl LzEditorApp {
 
     fn render_editor_fkey_bar(&mut self, ctx: &egui::Context) {
         let in_md_view = self.is_markdown_view();
+        let vz_fkeys = if !in_md_view {
+            self.macro_vm.function_key_labels().cloned()
+        } else {
+            None
+        };
+        let shift_held = ctx.input(|i| i.modifiers.shift);
+
+        if let Some(fkeys) = vz_fkeys {
+            let row = if shift_held && !fkeys.shifted.is_empty() {
+                &fkeys.shifted
+            } else {
+                &fkeys.normal
+            };
+            let fkey_names = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
+            let num_bg = if shift_held {
+                FKEY_NUM_FILER_BG
+            } else {
+                FKEY_NUM_BG
+            };
+            let mut clicked_idx: Option<usize> = None;
+
+            egui::TopBottomPanel::bottom("fkey_guide_bar")
+                .exact_height(FKEY_BAR_HEIGHT)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(FKEY_BAR_BG)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .stroke(Stroke::new(1.0_f32, BORDER_BLUE)),
+                )
+                .show(ctx, |ui| {
+                    let avail_w = ui.available_width();
+                    let block_gap = 18.0_f32;
+                    let key_gap = 4.0_f32;
+                    let btn_w = ((avail_w - block_gap - key_gap * 8.0) / 10.0).max(56.0);
+                    let btn_h = ui.available_height().max(24.0);
+
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = key_gap;
+
+                        for (i, &fkey_name) in fkey_names.iter().enumerate().take(5) {
+                            let label = row.get(i).map(|s| s.trim()).unwrap_or("");
+                            if Self::paint_fkey_button(
+                                ui,
+                                fkey_name,
+                                label,
+                                Vec2::new(btn_w, btn_h),
+                                num_bg,
+                            ) {
+                                clicked_idx = Some(i);
+                            }
+                        }
+
+                        ui.add_space(block_gap - key_gap);
+
+                        for (i, &fkey_name) in fkey_names.iter().enumerate().skip(5) {
+                            let label = row.get(i).map(|s| s.trim()).unwrap_or("");
+                            if Self::paint_fkey_button(
+                                ui,
+                                fkey_name,
+                                label,
+                                Vec2::new(btn_w, btn_h),
+                                num_bg,
+                            ) {
+                                clicked_idx = Some(i);
+                            }
+                        }
+                    });
+                });
+
+            if let Some(i) = clicked_idx {
+                self.dispatch_vz_fkey_click(i, shift_held);
+            }
+            return;
+        }
+
         let keys_left: &[(&str, &str, EditorAction)] = if in_md_view {
             &[
                 ("F1", "ヘルプ", EditorAction::ToggleHelp),
@@ -4986,6 +5120,41 @@ impl LzEditorApp {
 
         if let Some(action) = clicked_action {
             self.execute_editor_action(action);
+        }
+    }
+
+    fn dispatch_vz_fkey_click(&mut self, idx: usize, shift: bool) {
+        let fkeys = [
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+        ];
+        let Some(&key) = fkeys.get(idx) else {
+            return;
+        };
+        let mods = if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        if self.try_launch_macro_for_key(PrefixKey::None, key, mods) {
+            return;
+        }
+        let spec = if shift {
+            format!("\\[F{:02}]", idx + 1)
+        } else {
+            format!("[F{:02}]", idx + 1)
+        };
+        if let Some(cmd_num) = self.macro_vm.find_command_for_key(&spec) {
+            self.execute_command(CommandCode::Num(cmd_num));
+            self.need_scroll_to_cursor = true;
         }
     }
 
@@ -6584,7 +6753,10 @@ impl LzEditorApp {
                     + top_pad
                     + total_vrows as f32 * self.line_height
                     - scroll_y;
-                if eof_y >= editor_rect.min.y - self.line_height && eof_y <= editor_rect.max.y {
+                if self.show_eof
+                    && eof_y >= editor_rect.min.y - self.line_height
+                    && eof_y <= editor_rect.max.y
+                {
                     editor_painter.text(
                         Pos2::new(
                             editor_rect.min.x + left_pad - scroll_x,
@@ -9295,6 +9467,13 @@ impl LzEditorApp {
 }
 
 impl LzEditorApp {
+    /// Load a parsed `.DEF` file into [`MacroVm`] and apply its `* O` options to the GUI/editor.
+    fn load_def_file_and_sync(&mut self, def: &crate::macro_engine::ast::DefFile) {
+        let mut vm = std::mem::take(&mut self.macro_vm);
+        vm.load_def_file_with_bridge(def, self);
+        self.macro_vm = vm;
+    }
+
     fn step_macro_vm_once(&mut self) {
         let was_line_input = matches!(self.macro_vm.state(), VmState::WaitingLineInput { .. });
         self.macro_state.window_cols = self.last_wrap_cols.max(20);
@@ -10379,6 +10558,14 @@ impl EditorBridge for LzEditorApp {
         self.set_show_line_numbers(enabled);
     }
 
+    fn get_show_eof(&self) -> Option<bool> {
+        Some(self.show_eof)
+    }
+
+    fn set_show_eof(&mut self, enabled: bool) {
+        self.show_eof = enabled;
+    }
+
     fn get_read_only(&self) -> Option<bool> {
         Some(self.read_only)
     }
@@ -10478,6 +10665,7 @@ mod tests {
             split_mode: SplitMode::Single,
             split_active_pane: 0,
             split_secondary_buf: 0,
+            show_eof: true,
         }
     }
 
@@ -13606,6 +13794,197 @@ mod tests {
         press_key(&mut app, Key::Y, egui::Modifiers::NONE);
         assert!(!app.macro_vm.is_active());
         assert_eq!(app.status_message, "RELOADED");
+    }
+
+    #[test]
+    fn test_p3_parse_and_apply_c_f_o_sections_and_fkey_bar() {
+        use crate::macro_engine::ast::DefOptionValue;
+        use crate::macro_engine::parser::parse_def_str;
+
+        let def_src = r#"
+* C コマンドキー
+00	^Q ^K [ESC]	;２ストロークキー
+64	^KS  [F04]	:分割モード切替え
+70	[ESC]O	@O	:O カスタムオープン
+72	[ESC]N	@N	:N 新規オープン
+
+* F ファンクションキー表示
+"ﾌｧｲﾙ","窓換","文換","窓割","記憶","検索","置換","ｶｯﾄ","ｲﾝｻｰﾄ","ﾌﾞﾛｯｸ"
+"ﾓｰﾄﾞ"," ｻﾌﾞ","比較","窓動","複写","ﾏﾙﾁ","複写2","ｺﾋﾟｰ","ﾍﾟｰｽﾄ"," ﾀｸﾞ"
+
+* M マクロ
+2 [F01] "【ファイルメニュー】"
+	?. !01
+
+* P メニュー
+1	"",24,2 #70 #72
+
+* O オプション
+Ta4			;タブカラム数
+WD96			;表示カラム数
+PG55			;ページ長
+Dl-			;行番号の表示 OFF
+Dc+			;CR の表示 ON
+Dt-			;TAB の表示 OFF
+De-			;EOF の表示 OFF
+Ei-			;オートインデント OFF
+RO+			;View モード ON
+"#;
+
+        let def = parse_def_str(def_src).expect("parse *C/*F/*O DEF");
+
+        // Verify *C parsed entries
+        assert_eq!(def.command_keys.len(), 4);
+        assert_eq!(def.command_keys[0].cmd_num, 0);
+        assert_eq!(def.command_keys[0].keys, vec!["^Q", "^K", "[ESC]"]);
+        assert_eq!(def.command_keys[2].cmd_num, 70);
+        assert_eq!(def.command_keys[2].keys, vec!["[ESC]O", "@O"]);
+        assert_eq!(
+            def.command_keys[2].label.as_deref(),
+            Some("O カスタムオープン")
+        );
+
+        // Verify *F parsed rows
+        let fkeys = def.function_keys.as_ref().expect("*F parsed");
+        assert_eq!(fkeys.normal.len(), 10);
+        assert_eq!(fkeys.shifted.len(), 10);
+        assert_eq!(fkeys.normal[0], "ﾌｧｲﾙ");
+        assert_eq!(fkeys.shifted[0], "ﾓｰﾄﾞ");
+        assert_eq!(fkeys.shifted[9], " ﾀｸﾞ");
+
+        // Verify *O parsed options
+        assert!(def.options.iter().any(|o| o.name == "Ta" && o.value == DefOptionValue::Number(4)));
+        assert!(def.options.iter().any(|o| o.name == "Dl" && o.value == DefOptionValue::Flag(false)));
+        assert!(def.options.iter().any(|o| o.name == "RO" && o.value == DefOptionValue::Flag(true)));
+
+        // 1. Loading WITHOUT sync (fallback when -d is omitted) must NOT overwrite user AppConfig
+        let mut app_no_sync = make_test_app();
+        app_no_sync.config.show_line_numbers = true;
+        app_no_sync.config.show_whitespace = true;
+        app_no_sync.macro_vm.load_def_file(&def);
+        assert!(app_no_sync.config.show_line_numbers);
+        assert!(app_no_sync.config.show_whitespace);
+        assert!(!app_no_sync.read_only);
+
+        // 2. Loading WITH sync (-d specified) applies *O options to GUI & editor bridge
+        let mut app = make_test_app();
+        app.load_def_file_and_sync(&def);
+        assert_eq!(app.macro_state.tab_width, 4);
+        assert!(!app.config.show_line_numbers);
+        assert!(app.config.show_newline);
+        assert!(!app.config.show_whitespace);
+        assert!(!app.show_eof);
+        assert!(!app.macro_state.auto_indent);
+        assert!(app.read_only);
+
+        // Verify *C command labels take priority in !01 popup formatting
+        let menu = app.macro_vm.find_menu_in_scope(1, 1).expect("!01 menu").clone();
+        let lbl0 = app.macro_vm.format_popup_item_label(&menu.items[0], 1, &app);
+        assert_eq!(lbl0, "O カスタムオープン");
+        assert_eq!(app.macro_vm.two_stroke_prefixes(), vec!["^Q", "^K", "[ESC]"]);
+        assert_eq!(app.macro_vm.find_command_for_key("[F04]"), Some(64));
+
+        // Verify *F bar renders headlessly (normal & Shift held) and click dispatch works
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |c| app.run_frame(c));
+        let mut shift_input = egui::RawInput::default();
+        shift_input.modifiers.shift = true;
+        let _ = ctx.run(shift_input, |c| app.run_frame(c));
+
+        // Clicking F1 triggers [F01] macro -> !01 popup
+        app.dispatch_vz_fkey_click(0, false);
+        assert!(matches!(
+            app.macro_vm.state(),
+            VmState::WaitingPopup { menu_id: 1, .. }
+        ));
+        app.macro_vm.abort();
+
+        // Clicking F4 (no macro bound) dispatches *C [F04] -> #64 (toggle split mode)
+        assert_eq!(app.split_mode, SplitMode::Single);
+        app.dispatch_vz_fkey_click(3, false);
+        assert_eq!(app.split_mode, SplitMode::Horizontal);
+    }
+
+    #[test]
+    fn test_p3_real_vz_def_c_f_o_sections() {
+        let vz_def_path = Path::new("/home/tamane/projects/vzeditor/VZ157/VZ.DEF");
+        if !vz_def_path.exists() {
+            return;
+        }
+        let def = parse_def_file(vz_def_path).expect("parse real VZ.DEF");
+        assert!(def.command_keys.len() >= 70);
+        let fkeys = def.function_keys.as_ref().expect("VZ.DEF *F section");
+        assert_eq!(fkeys.normal.len(), 10);
+        assert_eq!(fkeys.shifted.len(), 10);
+        assert_eq!(fkeys.normal[0], "ﾌｧｲﾙ");
+        assert_eq!(fkeys.shifted[0], "ﾓｰﾄﾞ");
+        assert!(def.options.len() >= 40);
+
+        let mut app = make_test_app();
+        app.load_def_file_and_sync(&def);
+
+        // *O defaults from VZ.DEF: Ta8, Dc+, Dl-, Dt-, De+, Ei+, RO-
+        assert_eq!(app.macro_state.tab_width, 8);
+        assert!(app.config.show_newline);
+        assert!(!app.config.show_line_numbers);
+        assert!(!app.config.show_whitespace);
+        assert!(app.show_eof);
+        assert!(app.macro_state.auto_indent);
+        assert!(!app.read_only);
+
+        // !01 popup resolves #70 via *C label "O ファイルのオープン" (including initial key 'O')
+        let menu1 = app.macro_vm.find_menu_in_scope(1, 1).expect("!01").clone();
+        let lbl70 = app.macro_vm.format_popup_item_label(&menu1.items[0], 1, &app);
+        assert_eq!(lbl70, "O ファイルのオープン");
+        assert_eq!(LzEditorApp::popup_item_initial_char(&lbl70), Some('O'));
+    }
+
+    #[test]
+    fn test_default_def_search_path_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "lz_editor_default_def_search_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cfg_dir = base.join("config_dir");
+        let cwd_dir = base.join("cwd_dir");
+        fs::create_dir_all(&cfg_dir).expect("create cfg_dir");
+        fs::create_dir_all(&cwd_dir).expect("create cwd_dir");
+
+        let cfg = AppConfig::default();
+
+        // 1. Nothing exists -> empty (built-in default behavior)
+        assert!(resolve_default_def_paths(&cfg, Some(&cfg_dir), Some(&cwd_dir)).is_empty());
+
+        // 2. ~/.config/lz-editor/VZ.DEF equivalent exists -> auto-discovered
+        let cfg_vz_def = cfg_dir.join("VZ.DEF");
+        fs::write(&cfg_vz_def, "* C\n70 @O :O Open\n").expect("write cfg VZ.DEF");
+        assert_eq!(
+            resolve_default_def_paths(&cfg, Some(&cfg_dir), Some(&cwd_dir)),
+            vec![cfg_vz_def.clone()]
+        );
+
+        // 3. ./VZ.DEF in cwd takes precedence over config_dir/VZ.DEF
+        let cwd_vz_def = cwd_dir.join("VZ.DEF");
+        fs::write(&cwd_vz_def, "* C\n70 @O :O LocalOpen\n").expect("write cwd VZ.DEF");
+        assert_eq!(
+            resolve_default_def_paths(&cfg, Some(&cfg_dir), Some(&cwd_dir)),
+            vec![cwd_vz_def.clone()]
+        );
+
+        // 4. config.toml def_files takes precedence over fallback VZ.DEF
+        let custom_def = cfg_dir.join("MY_CUSTOM.DEF");
+        fs::write(&custom_def, "* C\n70 @O :O CustomOpen\n").expect("write custom def");
+        let cfg_with_defs = AppConfig {
+            def_files: vec!["MY_CUSTOM.DEF".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_default_def_paths(&cfg_with_defs, Some(&cfg_dir), Some(&cwd_dir)),
+            vec![custom_def]
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

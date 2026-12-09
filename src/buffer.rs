@@ -217,6 +217,29 @@ pub struct TextBuffer {
     redo_stack: Vec<UndoSnapshot>,
 }
 
+/// Encode UTF-8 text into Shift_JIS (CP932) bytes, replacing any unmappable characters with `?`
+/// instead of HTML numeric character references.
+fn encode_shift_jis_bytes(text: &str) -> Vec<u8> {
+    let mut encoder = encoding_rs::SHIFT_JIS.new_encoder();
+    let mut out = Vec::with_capacity(text.len());
+    let mut chunk = [0u8; 1024];
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(remaining, &mut chunk, true);
+        out.extend_from_slice(&chunk[..written]);
+        remaining = &remaining[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => continue,
+            encoding_rs::EncoderResult::Unmappable(_) => {
+                out.push(b'?');
+            }
+        }
+    }
+    out
+}
+
 impl Default for TextBuffer {
     fn default() -> Self {
         Self::new()
@@ -278,9 +301,19 @@ impl TextBuffer {
         })
     }
 
+    /// Encode `text` using this buffer's character encoding (`UTF-8` or `Shift_JIS` / CP932).
+    pub fn encode_text(&self, text: &str) -> Vec<u8> {
+        if self.encoding == "Shift_JIS" {
+            encode_shift_jis_bytes(text)
+        } else {
+            text.as_bytes().to_vec()
+        }
+    }
+
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
         let content = self.lines.join(self.line_ending);
-        fs::write(path, content)?;
+        let bytes = self.encode_text(&content);
+        fs::write(path, bytes)?;
         self.file_path = Some(path.to_path_buf());
         self.dirty = false;
         // Mark previous undo snapshots as dirty since they differ from the newly saved file
@@ -1687,5 +1720,82 @@ mod tests {
         let right_border_idx = buf.lines[0].chars().count() - 1;
         assert_eq!(buf.visual_col_at(0, right_border_idx), 10);
         assert_eq!(buf.visual_col_at(0, right_border_idx + 1), 12);
+    }
+
+    #[test]
+    fn test_shift_jis_and_utf8_file_load_edit_save_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lz_editor_encoding_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // 1. Shift_JIS (CP932) .def file load -> edit -> save roundtrip
+        let sjis_path = tmp_dir.join("sample_sjis.def");
+        let original_text = "* C コマンド\r\n70 [ESC]O @O :O ファイルのオープン\r\n* F\r\n\"ﾌｧｲﾙ\"\r\n";
+        let (sjis_bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode(original_text);
+        assert!(!had_errors);
+        fs::write(&sjis_path, &*sjis_bytes).expect("write sjis sample");
+
+        let mut buf = TextBuffer::from_file(&sjis_path).expect("load sjis file");
+        assert_eq!(buf.encoding, "Shift_JIS");
+        assert_eq!(buf.line_ending, "\r\n");
+        assert_eq!(buf.lines[0], "* C コマンド");
+        assert_eq!(buf.lines[1], "70 [ESC]O @O :O ファイルのオープン");
+        assert_eq!(buf.lines[3], "\"ﾌｧｲﾙ\"");
+
+        // Edit and save back: must remain Shift_JIS (CP932) with CRLF
+        buf.lines[1].push_str("（編集済み）");
+        buf.save_to_path(&sjis_path).expect("save sjis file");
+
+        let saved_raw = fs::read(&sjis_path).expect("read saved sjis bytes");
+        assert!(
+            std::str::from_utf8(&saved_raw).is_err(),
+            "Shift_JIS buffer must be saved as Shift_JIS, not UTF-8"
+        );
+        let (decoded_check, _, decode_err) = encoding_rs::SHIFT_JIS.decode(&saved_raw);
+        assert!(!decode_err);
+        assert!(decoded_check.contains("70 [ESC]O @O :O ファイルのオープン（編集済み）\r\n"));
+
+        let reloaded = TextBuffer::from_file(&sjis_path).expect("reload sjis file");
+        assert_eq!(reloaded.encoding, "Shift_JIS");
+        assert_eq!(reloaded.line_ending, "\r\n");
+        assert_eq!(
+            reloaded.lines[1],
+            "70 [ESC]O @O :O ファイルのオープン（編集済み）"
+        );
+
+        // 2. UTF-8 file load -> edit -> save roundtrip
+        let utf8_path = tmp_dir.join("sample_utf8.txt");
+        fs::write(&utf8_path, "日本語UTF-8テスト\n2行目\n").expect("write utf8 sample");
+        let mut ubuf = TextBuffer::from_file(&utf8_path).expect("load utf8 file");
+        assert_eq!(ubuf.encoding, "UTF-8");
+        assert_eq!(ubuf.line_ending, "\n");
+        ubuf.lines[0].push('★');
+        ubuf.save_to_path(&utf8_path).expect("save utf8 file");
+        let saved_utf8 = fs::read_to_string(&utf8_path).expect("saved file must be valid UTF-8");
+        assert_eq!(saved_utf8, "日本語UTF-8テスト★\n2行目\n");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_open_real_vz_def_cp932_as_normal_buffer() {
+        let vz_def = Path::new("/home/tamane/projects/vzeditor/VZ157/VZ.DEF");
+        if !vz_def.exists() {
+            return;
+        }
+        let buf = TextBuffer::from_file(vz_def).expect("open real CP932 VZ.DEF as normal buffer");
+        assert_eq!(buf.encoding, "Shift_JIS");
+        assert_eq!(buf.line_ending, "\r\n");
+
+        let joined = buf.lines.join("\n");
+        assert!(
+            !joined.contains('\u{FFFD}'),
+            "CP932 VZ.DEF must decode without replacement characters"
+        );
+        assert!(joined.contains("70\t[ESC]O\t@O\t:O ファイルのオープン"));
+        assert!(joined.contains("\"ﾌｧｲﾙ\""));
+        assert!(joined.contains("分割モード切替え"));
     }
 }

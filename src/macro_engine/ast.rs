@@ -301,11 +301,48 @@ pub struct PopupMenu {
     pub scope_id: u32,
 }
 
-/// Parsed contents of a VZ `.DEF` customization file (macro and pop-up menu sections).
+/// A parsed command key & display label entry from a `* C` (`* Command key`) section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandKeyDef {
+    /// Command number (`0` = two-stroke prefix keys, `1..=98` = VZ commands).
+    pub cmd_num: u8,
+    /// Trigger key specifications (e.g. `["[ESC]O", "@O"]`, `["^E", "[UP]"]`).
+    pub keys: Vec<String>,
+    /// Optional display label after `:` (e.g. `"O ファイルのオープン"`).
+    pub label: Option<String>,
+}
+
+/// Parsed function key guide bar labels from a `* F` (`* Function key`) section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionKeyLabels {
+    /// Normal `F01..F10` labels (row 1, up to 10 items).
+    pub normal: Vec<String>,
+    /// `Shift+F01..F10` labels (row 2, up to 10 items).
+    pub shifted: Vec<String>,
+}
+
+/// Value assigned to an option entry in a `* O` (`* Option`) section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefOptionValue {
+    Flag(bool),
+    Number(i16),
+}
+
+/// A parsed option entry from a `* O` (`* Option`) section (e.g. `Dl-`, `Dc+`, `Ta8`, `WD80`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefOption {
+    pub name: String,
+    pub value: DefOptionValue,
+}
+
+/// Parsed contents of a VZ `.DEF` customization file (`* C`, `* F`, `* M`, `* P`, `* O` sections).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefFile {
     pub macros: Vec<MacroDef>,
     pub menus: Vec<PopupMenu>,
+    pub command_keys: Vec<CommandKeyDef>,
+    pub function_keys: Option<FunctionKeyLabels>,
+    pub options: Vec<DefOption>,
 }
 
 impl DefFile {

@@ -2,8 +2,9 @@
 //! for VZ-compatible macros.
 
 use crate::macro_engine::ast::{
-    AssignOp, AssignTarget, BinaryOp, CommandCode, DefFile, Expr, MacroDef, MacroKind,
-    PopupItemAction, PopupMenu, PopupMenuItem, Stmt, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, CommandCode, CommandKeyDef, DefFile, DefOption,
+    DefOptionValue, Expr, FunctionKeyLabels, MacroDef, MacroKind, PopupItemAction, PopupMenu,
+    PopupMenuItem, Stmt, UnaryOp,
 };
 use crate::macro_engine::bridge::{
     char_to_vz_code, command_code_to_num, command_code_to_vz_keycode, vz_code_to_char,
@@ -375,6 +376,14 @@ pub struct MacroVm {
     memory: Vec<u8>,
     next_str_offset: u16,
     string_pool: HashMap<String, u16>,
+    /// Loaded `* C` command key definitions in declaration order.
+    command_keys: Vec<CommandKeyDef>,
+    /// Lookup map from VZ command number (`0..=98`) to `* C` display label.
+    command_labels: HashMap<u8, String>,
+    /// Loaded `* F` function key bar labels (normal & Shift rows).
+    function_keys: Option<FunctionKeyLabels>,
+    /// Loaded `* O` initial option definitions.
+    loaded_options: Vec<DefOption>,
     state: VmState,
 }
 
@@ -401,6 +410,10 @@ impl MacroVm {
             memory: vec![0u8; 65536],
             next_str_offset: STRING_POOL_START,
             string_pool: HashMap::new(),
+            command_keys: Vec::new(),
+            command_labels: HashMap::new(),
+            function_keys: None,
+            loaded_options: Vec::new(),
             state: VmState::Idle,
         }
     }
@@ -419,6 +432,42 @@ impl MacroVm {
 
     pub fn menus(&self) -> &[PopupMenu] {
         &self.menus
+    }
+
+    pub fn command_keys(&self) -> &[CommandKeyDef] {
+        &self.command_keys
+    }
+
+    pub fn command_label(&self, cmd_num: u8) -> Option<&str> {
+        self.command_labels.get(&cmd_num).map(String::as_str)
+    }
+
+    /// Return two-stroke prefix keys declared on command `00` in `* C` (e.g. `["^Q", "^K", "[ESC]"]`).
+    pub fn two_stroke_prefixes(&self) -> Vec<&str> {
+        self.command_keys
+            .iter()
+            .filter(|c| c.cmd_num == 0)
+            .flat_map(|c| c.keys.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Look up a `* C` command number (`1..=98`) bound to `key_spec` (case-insensitive, last definition wins).
+    pub fn find_command_for_key(&self, key_spec: &str) -> Option<u8> {
+        self.command_keys.iter().rev().find_map(|c| {
+            if c.cmd_num > 0 && c.keys.iter().any(|k| k.eq_ignore_ascii_case(key_spec)) {
+                Some(c.cmd_num)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn function_key_labels(&self) -> Option<&FunctionKeyLabels> {
+        self.function_keys.as_ref()
+    }
+
+    pub fn loaded_options(&self) -> &[DefOption] {
+        &self.loaded_options
     }
 
     /// Return the section scope ID of the active popup or currently executing macro frame.
@@ -516,9 +565,14 @@ impl MacroVm {
             lbl.clone()
         } else {
             match &item.action {
-                PopupItemAction::Command(cmd) => vz_command_label(*cmd)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("#{:02}", command_code_to_num(*cmd))),
+                PopupItemAction::Command(cmd) => {
+                    let num = command_code_to_num(*cmd);
+                    self.command_labels
+                        .get(&num)
+                        .cloned()
+                        .or_else(|| vz_command_label(*cmd).map(str::to_string))
+                        .unwrap_or_else(|| format!("#{:02}", num))
+                }
                 PopupItemAction::Macro(id) => self
                     .raw_macros
                     .iter()
@@ -594,8 +648,33 @@ impl MacroVm {
         })
     }
 
-    /// Load all macros and pop-up menus from a parsed [`DefFile`] into this VM.
+    /// Load all `* C` command keys/labels, `* F` function key labels, `* M` macros,
+    /// `* P` pop-up menus, and `* O` initial options from a parsed [`DefFile`] into this VM.
     pub fn load_def_file(&mut self, def: &DefFile) {
+        for ck in &def.command_keys {
+            if let Some(ref lbl) = ck.label {
+                self.command_labels.insert(ck.cmd_num, lbl.clone());
+            }
+            self.command_keys.push(ck.clone());
+        }
+        if let Some(ref fkeys) = def.function_keys {
+            self.function_keys = Some(fkeys.clone());
+        }
+        for opt in &def.options {
+            let key = opt.name.to_ascii_lowercase();
+            let val = match opt.value {
+                DefOptionValue::Flag(b) => i16::from(b),
+                DefOptionValue::Number(n) => n,
+            };
+            self.vars.insert(key.clone(), val);
+            if key == "ta" {
+                self.vars.insert("ht".to_string(), val.clamp(1, 32));
+            } else if key == "wd" {
+                self.vars.insert("we".to_string(), val.clamp(2, 250));
+            }
+            self.loaded_options.push(opt.clone());
+        }
+
         let scope_base = self.next_scope_base;
         let mut max_local_scope = 0u32;
         let mut current_owner = self.macros.len();
@@ -618,6 +697,37 @@ impl MacroVm {
             self.menus.push(remapped);
         }
         self.next_scope_base = scope_base + max_local_scope + 1;
+    }
+
+    /// Apply `* O` options from `def` onto `bridge` (synchronizing `Ta` -> `ht`, `Dl`, `Dc`,
+    /// `Dt`, `De`, `Ei`, `RO` -> `ro`, etc. into the host editor).
+    pub fn apply_def_options_to_bridge(&mut self, def: &DefFile, bridge: &mut dyn EditorBridge) {
+        for opt in &def.options {
+            let key = opt.name.to_ascii_lowercase();
+            let val = match opt.value {
+                DefOptionValue::Flag(b) => i16::from(b),
+                DefOptionValue::Number(n) => n,
+            };
+            match key.as_str() {
+                "ta" => self.set_var("ht", val, bridge),
+                "dl" => self.set_var("dl", val, bridge),
+                "dc" => self.set_var("dc", val, bridge),
+                "dt" => self.set_var("dt", val, bridge),
+                "de" => self.set_var("de", val, bridge),
+                "ei" => self.set_var("ei", val, bridge),
+                "ro" => self.set_var("ro", val, bridge),
+                "wd" | "we" => self.set_var("we", val, bridge),
+                _ => {
+                    self.vars.insert(key, val);
+                }
+            }
+        }
+    }
+
+    /// Load a [`DefFile`] and immediately apply its `* O` options to `bridge`.
+    pub fn load_def_file_with_bridge(&mut self, def: &DefFile, bridge: &mut dyn EditorBridge) {
+        self.load_def_file(def);
+        self.apply_def_options_to_bridge(def, bridge);
     }
 
     /// Load a standalone slice of statements as a temporary macro `#90` and prepare it for execution.
@@ -906,6 +1016,10 @@ impl MacroVm {
                 .get_show_line_numbers()
                 .map(i16::from)
                 .unwrap_or_else(|| *self.vars.get("dl").unwrap_or(&1)),
+            "de" => bridge
+                .get_show_eof()
+                .map(i16::from)
+                .unwrap_or_else(|| *self.vars.get("de").unwrap_or(&1)),
             "ro" => bridge
                 .get_read_only()
                 .map(i16::from)
@@ -942,6 +1056,10 @@ impl MacroVm {
             "dl" => {
                 self.vars.insert(key, i16::from(val != 0));
                 bridge.set_show_line_numbers(val != 0);
+            }
+            "de" => {
+                self.vars.insert(key, i16::from(val != 0));
+                bridge.set_show_eof(val != 0);
             }
             "ro" => {
                 self.vars.insert(key, i16::from(val != 0));
