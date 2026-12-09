@@ -698,43 +698,8 @@ impl LzEditorApp {
         app.macro_state.window_cols = initial_cols.max(20);
         app.macro_state.window_rows = initial_rows.max(5);
 
-        if !child_opts.def_files.is_empty() {
-            for def_path in &child_opts.def_files {
-                match parse_def_file(def_path) {
-                    Ok(def) => {
-                        app.load_def_file_and_sync(&def);
-                        if child_opts.read_only {
-                            app.read_only = true;
-                        }
-                    }
-                    Err(err) => {
-                        app.status_message =
-                            format!("DEF読込エラー ({}): {}", def_path.display(), err);
-                    }
-                }
-            }
-        } else {
-            let config_dir = app
-                .config_path
-                .as_deref()
-                .and_then(|p| p.parent())
-                .map(|p| p.to_path_buf())
-                .or_else(AppConfig::config_dir);
-            let cwd = std::env::current_dir().ok();
-            let default_defs = resolve_default_def_paths(
-                &app.config,
-                config_dir.as_deref(),
-                cwd.as_deref(),
-            );
-            for def_path in default_defs {
-                if let Ok(def) = parse_def_file(&def_path) {
-                    app.load_def_file_and_sync(&def);
-                    if child_opts.read_only {
-                        app.read_only = true;
-                    }
-                }
-            }
-        }
+        let cwd = std::env::current_dir().ok();
+        app.load_startup_def_files(&child_opts.def_files, child_opts.read_only, cwd.as_deref());
 
         if let Some(ref sel) = child_opts.startup_macro {
             if !app.macro_vm.launch_macro_by_selector(sel, 0) {
@@ -9477,6 +9442,43 @@ impl LzEditorApp {
         self.macro_vm = vm;
     }
 
+    /// Load startup `.DEF` files: explicit CLI `-d` paths take priority; otherwise auto-discover
+    /// via `config.toml` `def_files`, `./VZ.DEF`, and `~/.config/lz-editor/VZ.DEF`, applying
+    /// `* O` / `* C` / `* F` / `* M` / `* P` and preserving CLI `-r` read-only mode.
+    fn load_startup_def_files(
+        &mut self,
+        explicit_def_files: &[PathBuf],
+        cli_read_only: bool,
+        cwd: Option<&Path>,
+    ) {
+        let targets: Vec<PathBuf> = if !explicit_def_files.is_empty() {
+            explicit_def_files.to_vec()
+        } else {
+            let config_dir = self
+                .config_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+                .or_else(AppConfig::config_dir);
+            resolve_default_def_paths(&self.config, config_dir.as_deref(), cwd)
+        };
+
+        for def_path in targets {
+            match parse_def_file(&def_path) {
+                Ok(def) => {
+                    self.load_def_file_and_sync(&def);
+                    if cli_read_only {
+                        self.read_only = true;
+                    }
+                }
+                Err(err) => {
+                    self.status_message =
+                        format!("DEF読込エラー ({}): {}", def_path.display(), err);
+                }
+            }
+        }
+    }
+
     fn step_macro_vm_once(&mut self) {
         let was_line_input = matches!(self.macro_vm.state(), VmState::WaitingLineInput { .. });
         self.macro_state.window_cols = self.last_wrap_cols.max(20);
@@ -13986,6 +13988,88 @@ RO+			;View モード ON
             resolve_default_def_paths(&cfg_with_defs, Some(&cfg_dir), Some(&cwd_dir)),
             vec![custom_def]
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_no_args_startup_auto_loads_config_dir_vz_def_and_applies_all_sections() {
+        let base = std::env::temp_dir().join(format!(
+            "lz_editor_no_args_vz_def_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cfg_dir = base.join("config_dir");
+        let empty_cwd = base.join("empty_cwd");
+        fs::create_dir_all(&cfg_dir).expect("create cfg_dir");
+        fs::create_dir_all(&empty_cwd).expect("create empty_cwd");
+
+        let sample_vz_def = r#"
+* C コマンド
+00 ^Q ^K [ESC]
+70 [ESC]O @O :O ファイルのオープン
+
+* F ファンクションキー
+"ﾌｧｲﾙ","ﾍﾝｼｭｳ","ﾌﾞﾛｯｸ","ﾏﾄﾞ","ﾓｼﾞ","ｼﾞｮｳﾎｳ","ｹﾝｻｸ","ﾁｶﾝ","ﾏｸﾛ","ﾌｧｲﾗ"
+"ﾓｰﾄﾞ","ﾀﾌﾞ","ｹｲｾﾝ","ﾋｶｸ","ﾄｳﾛｸ","ｶﾝｷｮｳ","ﾄｼﾞﾙ","ﾎｿﾞﾝ","ｼｭｳﾘｮｳ","ﾍﾙﾌﾟ"
+
+* M マクロ
+1 [F01] "ファイルメニュー" !01 .
+
+* P ポップアップメニュー
+1 "ファイル", 20, 1
+        #70
+
+* O オプション
+Ta8 Dl- Dc+ Dt- De+ Ei+ RO-
+"#;
+        let cfg_vz_def = cfg_dir.join("VZ.DEF");
+        let (sjis_bytes, _, had_err) = encoding_rs::SHIFT_JIS.encode(sample_vz_def);
+        assert!(!had_err);
+        fs::write(&cfg_vz_def, &*sjis_bytes).expect("write CP932 VZ.DEF in config dir");
+
+        // 1. No-args startup (explicit_def_files = &[]) auto-loads config_dir/VZ.DEF
+        let mut app = make_test_app();
+        app.config_path = Some(cfg_dir.join("config.toml"));
+        app.config.show_line_numbers = true;
+        app.config.show_whitespace = true;
+        app.macro_state.tab_width = 4;
+
+        app.load_startup_def_files(&[], false, Some(&empty_cwd));
+
+        // * O applied
+        assert_eq!(app.macro_state.tab_width, 8);
+        assert!(!app.config.show_line_numbers);
+        assert!(app.config.show_newline);
+        assert!(!app.config.show_whitespace);
+        assert!(app.show_eof);
+        assert!(app.macro_state.auto_indent);
+        assert!(!app.read_only);
+
+        // * C, * F, * M, * P applied
+        assert_eq!(app.macro_vm.command_label(70), Some("O ファイルのオープン"));
+        let fkeys = app
+            .macro_vm
+            .function_key_labels()
+            .expect("* F labels must be loaded on no-args startup");
+        assert_eq!(fkeys.normal[0], "ﾌｧｲﾙ");
+        assert_eq!(fkeys.shifted[0], "ﾓｰﾄﾞ");
+        let menu1 = app
+            .macro_vm
+            .find_menu_in_scope(1, 1)
+            .expect("* P menu !01 must be loaded")
+            .clone();
+        assert_eq!(
+            app.macro_vm.format_popup_item_label(&menu1.items[0], 1, &app),
+            "O ファイルのオープン"
+        );
+        assert!(app.macro_vm.launch_macro_by_selector("1", 0));
+
+        // 2. CLI -r (read_only = true) is preserved even when VZ.DEF specifies RO-
+        let mut ro_app = make_test_app();
+        ro_app.config_path = Some(cfg_dir.join("config.toml"));
+        ro_app.load_startup_def_files(&[], true, Some(&empty_cwd));
+        assert!(ro_app.read_only);
 
         let _ = fs::remove_dir_all(&base);
     }
