@@ -728,7 +728,10 @@ impl LzEditorApp {
             );
             for def_path in default_defs {
                 if let Ok(def) = parse_def_file(&def_path) {
-                    app.macro_vm.load_def_file(&def);
+                    app.load_def_file_and_sync(&def);
+                    if child_opts.read_only {
+                        app.read_only = true;
+                    }
                 }
             }
         }

@@ -79,6 +79,8 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Uses a per-user Unix domain socket (`$XDG_RUNTIME_DIR/lz-editor.sock` or `/tmp/lz-editor-$USER.sock`) to prevent duplicate instances—subsequent launches forward `OPEN <path>`, `SHOW`, or `TOGGLE` to the running process and exit immediately. Launch hidden in the background with `lz -z` (`--daemon`), toggle visibility anytime with `lz --toggle`, or enable **常駐モード（TSRモード）** in Settings (`config.toml`). When resident mode is ON, the window title displays `[常駐]`, `^Q` → `Q` and the window `×` button hide the window while keeping buffers in memory, and only `^Q` → `X` fully exits (with unsaved confirmation).
 - **VZ-Compatible Macro Engine (`MacroVm` / `EditorBridge`) & Unmodified `GAME.DEF` Support / VZ 互換マクロエンジン＆本家 `GAME.DEF` 無改造動作 (v0.6.0)**  
   Clean-room VZ macro lexer, AST, recursive-descent parser, and non-blocking coroutine virtual machine (`MacroVm`) connected to the editor via `EditorBridge`. Automatically decodes Shift-JIS (CP932 + PC-98 box-drawing) and UTF-8 `.DEF` files, and supports 16-bit signed arithmetic, system variables & save stack (`mr[`/`du]`), control flow (`?`/`??`/`?.`, loops, `>?{}`/`>!{}` switches, `&nn`/`&q` subroutines, `>>`/`>+n`/`>^` jumps), pop-up menus (`!nn`), non-blocking timers/key input (`&w`/`&k`), `&m` printf messages, and DOS time shim (`&i($21)`). Runs authentic unmodified VZ `.DEF` macros—including the classic **`GAME.DEF` (Tetris)**—with CJK display-width (`width_cjk`) alignment for `■`/`□`/box-drawing characters.
+- **Full `VZ.DEF` (`* C` / `* F` / `* O`) Integration, Auto-Loading & Shift-JIS Save Roundtrip / 本家 `VZ.DEF` フル連携・自動読込＆Shift-JIS 保存対応 (v0.6.1)**  
+  Parses `* C` (command keys & labels for `!01`–`!03` pop-up menus with initial-key selection), `* F` (10-split VZ function key guide bar with `Shift` row switching and click dispatch), and `* O` (initial option sync for `Ta`→`ht`, `Dl`, `Dc`, `Dt`, `De`, `Ei`, `RO`→`ro`). Automatically loads `~/.config/lz-editor/VZ.DEF` (or `config.toml` `[macro] def_files`) when `-d` is omitted, and preserves Shift-JIS (CP932) encoding when editing and saving `.DEF` or other legacy Shift-JIS text files.
 
 ---
 
@@ -158,6 +160,24 @@ lz -r -d /path/to/GAME.DEF +Game
 # Or by macro number / またはマクロ番号で指定
 lz -r /path/to/GAME.DEF +1
 ```
+
+### VZ.DEF Setup & Auto-Loading / 本家 `VZ.DEF` の導入と自動読み込み
+
+You can fetch the original `VZ.DEF` from the official [`vcraftjp/VZEditor`](https://github.com/vcraftjp/VZEditor) repository and place it in `~/.config/lz-editor/VZ.DEF` with a single command:  
+公式リポジトリ [`vcraftjp/VZEditor`](https://github.com/vcraftjp/VZEditor) から本家 `VZ.DEF` を取得し、`~/.config/lz-editor/VZ.DEF` へ配置するだけで、次回起動時から自動的に `* C`・`* F`・`* O`・`* M`・`* P` が読み込まれます。
+
+```bash
+mkdir -p ~/.config/lz-editor && curl -fL https://raw.githubusercontent.com/vcraftjp/VZEditor/main/VZ157/VZ.DEF -o ~/.config/lz-editor/VZ.DEF
+```
+
+- **Search Order when `-d` is omitted / `-d` 未指定時の検索順序**:
+  1. `config.toml` の `[macro] def_files = [...]`（または `def_file = "..."`）で指定されたパス（先頭 `~/` 展開対応）
+  2. カレントディレクトリの `./VZ.DEF`
+  3. `~/.config/lz-editor/VZ.DEF`（`$XDG_CONFIG_HOME/lz-editor/VZ.DEF`）
+  - `-d <FILE.def>` を明示指定した場合は CLI 指定が最優先されます。いずれの `.def` も存在しない場合は、従来通り組み込み設定のまま起動します。
+- **Using `VZ.DEF` / 使い方**:
+  - 配置後にそのまま `lz` を起動すると、画面下部に `* F` 定義の 10 分割ファンクションキーガイドバー（`F1`〜`F10`、`Shift` 押下中は 2 行目ラベルへ切替）が表示され、クリックまたはキー操作でポップアップメニュー（`!01` ファイルメニュー等）やマクロを呼び出せます。
+  - `VZ.DEF`（Shift-JIS / CP932）自体を `lz ~/.config/lz-editor/VZ.DEF` のように通常ファイルとして開いて編集・上書き保存しても、元の文字コード（`Shift_JIS`）と改行コード（`CRLF`）を維持したまま書き戻されます。
 
 ---
 
@@ -254,7 +274,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 
 ## Roadmap / TODO
 
-### Completed / 実装済み（〜 v0.6.0）
+### Completed / 実装済み（〜 v0.6.1）
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -267,6 +287,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.5.1**: Wayland/GNOME TSR resident-mode startup hide and close-guard improvements
 - [x] **v0.5.2**: Pure-Rust `ksni` Linux system tray icon & menu (`Toggle` / `New Buffer` / `Exit`), headless parent daemon + `--gui-child` subprocess separation with atomic session handoff for reliable foreground re-mapping on Wayland/GNOME, and immediate D-Bus tray cleanup on full exit
 - [x] **v0.6.0**: Clean-room VZ-compatible macro engine (Shift-JIS/UTF-8 `.DEF` decoder, lexer, AST, recursive-descent parser, non-blocking coroutine `MacroVm`, and decoupled `EditorBridge` / `BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
+- [x] **v0.6.1**: Full `VZ.DEF` `* C` / `* F` / `* O` integration (command labels, 10-split VZ function key guide bar with `Shift` switching, initial option sync), app-layer macro commands & `&g`/`&a` interactive prompts, automatic loading of `~/.config/lz-editor/VZ.DEF` & `config.toml` `def_files`, and Shift-JIS (CP932) load/edit/save roundtrip
 
 ### Planned / 今後の予定
 
