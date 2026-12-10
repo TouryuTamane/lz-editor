@@ -218,6 +218,30 @@ sudo mv lz-linux-x86_64 /usr/local/bin/lz
 lz
 ```
 
+### Resident Mode (`lz -z`) & Autostart on Login / 常駐モード（`lz -z`）とログイン時自動起動
+
+Launching `lz -z` keeps LZ Editor resident in the system tray so subsequent `lz` launches and external file opens (`lz <file>`) respond instantaneously via single-instance Unix socket IPC.  
+`lz -z` でシステムトレイに常駐させておくと、2回目以降の起動や外部からのファイルオープンが単一インスタンス IPC 経由で高速に動作します。
+
+To start LZ Editor automatically in resident mode on desktop login, create `~/.config/autostart/lz-editor.desktop` with the following one-liner (adjust `Exec=` if installed outside `/usr/bin/lz`):  
+デスクトップへのログイン時に常駐モードで自動起動するには、以下のワンライナーで `~/.config/autostart/lz-editor.desktop` を作成します（`/usr/bin/lz` 以外に配置した場合は `Exec=` を適宜変更してください）。
+
+```bash
+mkdir -p ~/.config/autostart && cat << 'EOF' > ~/.config/autostart/lz-editor.desktop
+[Desktop Entry]
+Type=Application
+Name=LZ Editor (Resident)
+Comment=Start LZ Editor in TSR resident mode
+Exec=/usr/bin/lz -z
+Icon=lz-editor
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+```
+
+> **Note (GNOME)**: If the tray icon does not appear in the top bar on GNOME, install and enable the `gnome-shell-extension-appindicator` (AppIndicator) extension.  
+> **補足（GNOME 環境）**: トップバーにトレイアイコンが表示されない場合は、`gnome-shell-extension-appindicator`（AppIndicator 拡張機能）を導入・有効化してください。
+
 ---
 
 ## Requirements & Build / 動作環境とビルド
