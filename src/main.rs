@@ -288,7 +288,13 @@ fn run_resident_parent_daemon(
         })
     });
 
-    let mut tray_handle = TrayHandle::spawn(wake_tx).ok();
+    let mut tray_handle = match TrayHandle::spawn(wake_tx) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("lz: warning: failed to initialize system tray icon: {err}");
+            None
+        }
+    };
     let mut active_child: Option<ActiveGuiChild> = None;
     let mut spawn_seq: u64 = 0;
 

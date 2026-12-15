@@ -73,6 +73,11 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   Clean-room VZ macro lexer, AST, recursive-descent parser, and non-blocking coroutine virtual machine (`MacroVm`) connected to the editor via `EditorBridge`. Automatically decodes Shift-JIS (CP932 + PC-98 box-drawing) and UTF-8 `.DEF` files, and supports 16-bit signed arithmetic, system variables & save stack (`mr[`/`du]`), control flow (`?`/`??`/`?.`, loops, `>?{}`/`>!{}` switches, `&nn`/`&q` subroutines, `>>`/`>+n`/`>^` jumps), pop-up menus (`!nn`), non-blocking timers/key input (`&w`/`&k`), `&m` printf messages, and DOS time shim (`&i($21)`). Runs authentic unmodified VZ `.DEF` macros—including the classic **`GAME.DEF` (Tetris)**—with CJK display-width (`width_cjk`) alignment for `■`/`□`/box-drawing characters.
 - **Full `VZ.DEF` (`* C` / `* F` / `* O`) Integration, Auto-Loading & Shift-JIS Save Roundtrip (v0.6.1)**  
   Parses `* C` (command keys & labels for `!01`–`!03` pop-up menus with initial-key selection), `* F` (10-split VZ function key guide bar with `Shift` row switching and click dispatch), and `* O` (initial option sync for `Ta`→`ht`, `Dl`, `Dc`, `Dt`, `De`, `Ei`, `RO`→`ro`). Automatically loads `~/.config/lz-editor/VZ.DEF` (or `config.toml` `[macro] def_files`) when `-d` is omitted, and preserves Shift-JIS (CP932) encoding when editing and saving `.DEF` or other legacy Shift-JIS text files.
+- **Multi-Buffer Tab Bar, Quick Buffer Switcher & Search/Replace Visibility (v0.7.0)**  
+  Inspired by WZ EDITOR 10's keyboard-first design (`tabf`/`mdicls`, `swwin`/`window`, `NFIND`/`replace-area`):
+  - **Compact Multi-Buffer Tab Bar**: Displayed under the status bar when 2+ buffers are open (auto-hidden for a single buffer to preserve vertical space). Dirty buffers appear in **bold** with a `*` indicator; the active tab includes a right-edge `×` close button with unsaved-changes protection, and clicking any tab switches directly.
+  - **Mouseless Quick Buffer Switching**: Press `Ctrl+Tab` to toggle back and forth between the current buffer and the most recently edited buffer in one stroke, or press `Ctrl+B` (or `Tools` → `Buffer List...` / click `一覧 ^B`) to open the **Buffer List Modal** showing buffer numbers, dirty flags, filenames, encodings, and line counts with `↑`/`↓` + `Enter` (or `1`–`9`) instant jump.
+  - **Real-Time Search Match Counter & Auto Replace-in-Selection**: Shows a live `current / total` counter (e.g., `5 / 12`) both beside the search input and in the status bar during search and continuous search (`Ctrl+L`). Opening Replace (`Ctrl+Q`→`A` / `Ctrl+H`) while text is selected automatically enables **`[✓]選択範囲内` (Replace in Selection)** so 1-by-1 and Replace All operate strictly within the selected range (toggleable anytime).
 
 ---
 
@@ -93,13 +98,15 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl+Q` → `R` / `Ctrl+Home` | Jump to document top |
 | `Ctrl+Q` → `Ctrl+C` / `Ctrl+End` | Jump to document bottom |
 | `Ctrl+R` / `PageUp` / `PageDown` | Scroll page Up / Down |
-| `Ctrl+Q` → `F` / `Ctrl+F` | Open bottom search bar (`Enter`: next, `Shift+Enter`: prev) |
-| `Ctrl+L` (`Ctrl+Shift+L`) | Repeat search next (previous) |
-| `Ctrl+Q` → `A` / `Ctrl+H` | Open search & replace bar (`Enter`: 1-by-1, `Ctrl+Enter`: Replace All) |
+| `Ctrl+Q` → `F` / `Ctrl+F` | Open bottom search bar with live `current / total` counter (`Enter`: next, `Shift+Enter`: prev) |
+| `Ctrl+L` (`Ctrl+Shift+L`) | Repeat search next (previous) with live match counter |
+| `Ctrl+Q` → `A` / `Ctrl+H` | Open search & replace bar (`Enter`: 1-by-1, `Ctrl+Enter`: Replace All; auto-enables Replace in Selection when text is selected) |
 | `Ctrl+Y` / `F6` | Delete current line |
 | `Ctrl+G` / `Delete` | Delete character at cursor (or bulk-delete active/box selection) |
 | `BackSpace` | Delete previous character (or bulk-delete active/box selection) |
-| `Ctrl+W` (`Ctrl+Shift+W`) | Switch next (previous) buffer |
+| `Ctrl+W` (`Ctrl+Shift+W`) | Switch next (previous) buffer sequentially |
+| `Ctrl+Tab` | Toggle between current and most recently edited buffer |
+| `Ctrl+B` | Open Buffer List modal (`↑`/`↓` + `Enter` or `1`–`9` to jump) |
 | `Ctrl+P` / `Ctrl+K` → `V` / `Alt+P` | Toggle Markdown Edit / View mode |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset |
 | `Ctrl+K` → `D` / `F10` | Save / Save As dialog |
@@ -282,7 +289,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 
 ## Roadmap / TODO
 
-### Completed (up to v0.6.1)
+### Completed (up to v0.7.0)
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -296,10 +303,10 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.5.2**: Pure-Rust `ksni` Linux system tray icon & menu (`Toggle` / `New Buffer` / `Exit`), headless parent daemon + `--gui-child` subprocess separation with atomic session handoff for reliable foreground re-mapping on Wayland/GNOME, and immediate D-Bus tray cleanup on full exit
 - [x] **v0.6.0**: Clean-room VZ-compatible macro engine (Shift-JIS/UTF-8 `.DEF` decoder, lexer, AST, recursive-descent parser, non-blocking coroutine `MacroVm`, and decoupled `EditorBridge` / `BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
 - [x] **v0.6.1**: Full `VZ.DEF` `* C` / `* F` / `* O` integration (command labels, 10-split VZ function key guide bar with `Shift` switching, initial option sync), app-layer macro commands & `&g`/`&a` interactive prompts, automatic loading of `~/.config/lz-editor/VZ.DEF` & `config.toml` `def_files`, and Shift-JIS (CP932) load/edit/save roundtrip
+- [x] **v0.7.0**: Compact multi-buffer tab bar (bold `*` dirty indicators, active tab `×` close button with unsaved guard, direct click switching, auto-hidden for 1 buffer), `Ctrl+Tab` MRU previous-buffer toggle, `Ctrl+B` Buffer List modal (`↑`/`↓` + `Enter` / `1`–`9` jump with dirty & encoding columns), real-time `current / total` search match counter in both search bar & status bar, and automatic Replace-in-Selection when opening Replace with an active selection
 
 ### Planned
 
-- [ ] **Visual multi-buffer tab bar** — Clickable tab switching with dirty indicators
 - [ ] **Enhanced regex search & bulk replace** — Regex search and capture-group Replace All support
 - [ ] **Custom external font selection** — Arbitrary `.ttf` / `.otf` font path selection in Settings & `config.toml`
 - [ ] **Simple keyboard macro recording & playback** — Record and replay ad-hoc keystroke sequences

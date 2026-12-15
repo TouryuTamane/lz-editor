@@ -138,6 +138,10 @@ pub struct SearchState {
     pub query: String,
     pub replacement: String,
     pub case_sensitive: bool,
+    /// Whether replacement/matching is restricted to `selection_scope` (WZ10 replace-area)
+    pub replace_in_selection: bool,
+    /// Captured normalized selection range `((start_line, start_col), (end_line, end_col))`
+    pub selection_scope: Option<((usize, usize), (usize, usize))>,
     /// Pending focus request for the next UI render frame
     pub focus_target: Option<SearchFocus>,
     /// If true, select all text inside the newly focused TextEdit
@@ -147,13 +151,25 @@ pub struct SearchState {
 
     matches: Vec<SearchMatch>,
     pub current_match: Option<usize>,
-    cache_key: Option<(usize, u64, String, bool)>,
+    cache_key: Option<(
+        usize,
+        u64,
+        String,
+        bool,
+        Option<((usize, usize), (usize, usize))>,
+    )>,
 }
 
 impl Default for SearchState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns true if `m` falls completely within the normalized selection `scope`.
+pub fn match_in_scope(m: &SearchMatch, scope: ((usize, usize), (usize, usize))) -> bool {
+    let ((sl, sc), (el, ec)) = scope;
+    (m.line, m.start_col) >= (sl, sc) && (m.line, m.end_col) <= (el, ec)
 }
 
 impl SearchState {
@@ -165,6 +181,8 @@ impl SearchState {
             query: String::new(),
             replacement: String::new(),
             case_sensitive: false,
+            replace_in_selection: false,
+            selection_scope: None,
             focus_target: None,
             select_all_on_focus: false,
             search_origin: (0, 0),
@@ -178,22 +196,59 @@ impl SearchState {
         self.cache_key = None;
     }
 
-    /// Recompute cached matches only when the active buffer, revision, query, or case sensitivity changes.
+    /// Returns the active selection scope when replace-in-selection mode is enabled.
+    pub fn active_scope(&self) -> Option<((usize, usize), (usize, usize))> {
+        if self.replace_mode && self.replace_in_selection {
+            self.selection_scope
+        } else {
+            None
+        }
+    }
+
+    /// Formats the real-time `current / total` match counter (e.g. `"5 / 12"`).
+    /// Returns `None` when the search query is empty.
+    pub fn match_counter_text(&self) -> Option<String> {
+        if self.query.is_empty() {
+            return None;
+        }
+        let total = self.matches.len();
+        if total == 0 {
+            Some("0 / 0".to_string())
+        } else if let Some(idx) = self.current_match {
+            Some(format!("{} / {}", idx + 1, total))
+        } else {
+            Some(format!("- / {}", total))
+        }
+    }
+
+    /// Recompute cached matches only when the active buffer, revision, query, case sensitivity, or scope changes.
     pub fn ensure_matches(&mut self, buf_idx: usize, buf: &TextBuffer) {
+        let scope = self.active_scope();
         let valid = match &self.cache_key {
-            Some((b, rev, q, cs)) => {
+            Some((b, rev, q, cs, sc)) => {
                 *b == buf_idx
                     && *rev == buf.revision
                     && *q == self.query
                     && *cs == self.case_sensitive
+                    && *sc == scope
             }
             None => false,
         };
         if valid {
             return;
         }
-        self.matches = find_all_matches(&buf.lines, &self.query, self.case_sensitive);
-        self.cache_key = Some((buf_idx, buf.revision, self.query.clone(), self.case_sensitive));
+        let mut all = find_all_matches(&buf.lines, &self.query, self.case_sensitive);
+        if let Some(sc) = scope {
+            all.retain(|m| match_in_scope(m, sc));
+        }
+        self.matches = all;
+        self.cache_key = Some((
+            buf_idx,
+            buf.revision,
+            self.query.clone(),
+            self.case_sensitive,
+            scope,
+        ));
         self.sync_current_match_with_cursor(buf.cursor_line, buf.cursor_col);
     }
 
@@ -418,5 +473,43 @@ mod tests {
         let (base2, line2) = st.matches_on_line(2);
         assert_eq!(base2, 2);
         assert_eq!(line2.len(), 1);
+    }
+
+    #[test]
+    fn test_selection_scope_filtering_and_match_counter_text() {
+        let mut buf = TextBuffer::new();
+        buf.insert_text("foo alpha\nbar foo baz foo\nfoo end");
+
+        let mut st = SearchState::new();
+        assert_eq!(st.match_counter_text(), None);
+
+        st.query = "foo".to_string();
+        st.ensure_matches(0, &buf);
+        assert_eq!(st.matches().len(), 4);
+        assert_eq!(st.match_counter_text().as_deref(), Some("- / 4"));
+
+        let _ = st.find_at_or_after(0, 0);
+        assert_eq!(st.match_counter_text().as_deref(), Some("1 / 4"));
+        let _ = st.find_next_after(0, 0);
+        assert_eq!(st.match_counter_text().as_deref(), Some("2 / 4"));
+
+        // Enable replace_in_selection scoped strictly to line 1 ("bar foo baz foo")
+        st.replace_mode = true;
+        st.replace_in_selection = true;
+        st.selection_scope = Some(((1, 0), (1, 15)));
+        st.ensure_matches(0, &buf);
+        assert_eq!(st.matches().len(), 2);
+        assert_eq!(st.matches()[0].line, 1);
+        assert_eq!(st.matches()[0].start_col, 4);
+        assert_eq!(st.matches()[1].line, 1);
+        assert_eq!(st.matches()[1].start_col, 12);
+
+        let _ = st.find_at_or_after(1, 0);
+        assert_eq!(st.match_counter_text().as_deref(), Some("1 / 2"));
+
+        // Non-matching query gives "0 / 0"
+        st.query = "zzz".to_string();
+        st.ensure_matches(0, &buf);
+        assert_eq!(st.match_counter_text().as_deref(), Some("0 / 0"));
     }
 }

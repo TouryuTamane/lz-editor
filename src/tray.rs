@@ -22,12 +22,16 @@ mod linux_impl {
     use ksni::blocking::{Handle, TrayMethods};
     use std::sync::LazyLock;
 
-    struct LzTray {
+    pub(super) struct LzTray {
         tx: Sender<TrayCommand>,
         wake_tx: Sender<()>,
     }
 
     impl LzTray {
+        pub(super) fn new(tx: Sender<TrayCommand>, wake_tx: Sender<()>) -> Self {
+            Self { tx, wake_tx }
+        }
+
         fn send(&self, cmd: TrayCommand) {
             if self.tx.send(cmd).is_ok() {
                 let _ = self.wake_tx.send(());
@@ -45,7 +49,10 @@ mod linux_impl {
         }
 
         fn icon_name(&self) -> String {
-            "lz-editor".to_string()
+            // Leave IconName empty so GNOME AppIndicator (`appindicatorsupport`) uses
+            // `icon_pixmap()` directly instead of unconditionally creating a `Gio.ThemedIcon`
+            // that never falls back to `IconPixmap` when the icon is missing from the active theme.
+            String::new()
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -59,6 +66,21 @@ mod linux_impl {
                 }
             });
             vec![ICON.clone()]
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: "LZ Editor [常駐]".to_string(),
+                description: "クリックで表示 / 非表示切替".to_string(),
+                ..Default::default()
+            }
+        }
+
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            eprintln!(
+                "lz: warning: StatusNotifierWatcher offline ({reason:?}); waiting for tray host"
+            );
+            true
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -107,8 +129,11 @@ mod linux_impl {
     impl TrayHandle {
         pub fn spawn(wake_tx: Sender<()>) -> Result<Self, String> {
             let (tx, rx) = mpsc::channel();
-            let tray = LzTray { tx, wake_tx };
-            let handle = tray.spawn().map_err(|e| format!("{e}"))?;
+            let tray = LzTray::new(tx, wake_tx);
+            let handle = tray
+                .assume_sni_available(true)
+                .spawn()
+                .map_err(|e| format!("{e}"))?;
             Ok(Self { rx, handle })
         }
 
@@ -187,5 +212,24 @@ mod tests {
         assert_eq!(icon.rgba.len(), expected_len);
         let argb = rgba_to_argb(icon.rgba);
         assert_eq!(argb.len(), expected_len);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_tray_uses_pixmap_with_empty_icon_name() {
+        use ksni::Tray;
+
+        let (tx, _rx) = mpsc::channel();
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        let tray = linux_impl::LzTray::new(tx, wake_tx);
+        assert!(
+            tray.icon_name().is_empty(),
+            "IconName must be empty so GNOME AppIndicator renders IconPixmap directly"
+        );
+        let pixmaps = tray.icon_pixmap();
+        assert_eq!(pixmaps.len(), 1);
+        assert_eq!(pixmaps[0].width, 64);
+        assert_eq!(pixmaps[0].height, 64);
+        assert_eq!(pixmaps[0].data.len(), 64 * 64 * 4);
     }
 }

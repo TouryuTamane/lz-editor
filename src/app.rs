@@ -229,6 +229,8 @@ enum MenuAction {
     FontZoomOut,
     FontReset,
     NextBuffer,
+    PreviousBuffer,
+    BufferList,
     ToggleShowNewline,
     ToggleShowWhitespace,
     ToggleWordWrap,
@@ -312,6 +314,9 @@ enum FilerModal {
     PrintDialog {
         mode_markdown: bool,
         show_line_numbers: bool,
+    },
+    BufferList {
+        selected: usize,
     },
 }
 
@@ -418,6 +423,7 @@ pub struct LzEditorApp {
     mode: AppMode,
     buffers: Vec<BufferSlot>,
     active_buf: usize,
+    prev_active_buf: Option<usize>,
     filer: FilerState,
 
     prefix: PrefixKey,
@@ -588,6 +594,7 @@ impl LzEditorApp {
             mode: AppMode::Editor,
             buffers: vec![BufferSlot::new(TextBuffer::new())],
             active_buf: 0,
+            prev_active_buf: None,
             filer: FilerState::new(initial_dir),
             prefix: PrefixKey::None,
             status_message,
@@ -1280,6 +1287,13 @@ impl LzEditorApp {
 
     // --- Multi-Buffer Management ---
 
+    fn set_active_buf(&mut self, next: usize) {
+        if next < self.buffers.len() && next != self.active_buf {
+            self.prev_active_buf = Some(self.active_buf);
+            self.active_buf = next;
+        }
+    }
+
     fn open_file_in_buffer(&mut self, path: PathBuf) {
         let canon_target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
 
@@ -1290,7 +1304,7 @@ impl LzEditorApp {
                 canon_p == canon_target
             })
         }) {
-            self.active_buf = existing_idx;
+            self.set_active_buf(existing_idx);
             self.mode = AppMode::Editor;
             self.need_scroll_to_cursor = true;
             if self.cur_slot().markdown_view {
@@ -1313,9 +1327,11 @@ impl LzEditorApp {
                 if self.buffers.len() == 1 && self.buffers[0].is_untouched_untitled() {
                     self.buffers[0] = BufferSlot::new(buf);
                     self.active_buf = 0;
+                    self.prev_active_buf = None;
                 } else {
                     self.buffers.push(BufferSlot::new(buf));
-                    self.active_buf = self.buffers.len() - 1;
+                    let next = self.buffers.len() - 1;
+                    self.set_active_buf(next);
                 }
                 self.mode = AppMode::Editor;
                 self.need_scroll_to_cursor = true;
@@ -1343,7 +1359,8 @@ impl LzEditorApp {
 
     fn new_empty_buffer(&mut self) {
         self.buffers.push(BufferSlot::new(TextBuffer::new()));
-        self.active_buf = self.buffers.len() - 1;
+        let next = self.buffers.len() - 1;
+        self.set_active_buf(next);
         self.mode = AppMode::Editor;
         self.need_scroll_to_cursor = true;
         self.status_message = format!(
@@ -1362,7 +1379,7 @@ impl LzEditorApp {
             return;
         }
         let next = ((self.active_buf as isize + delta).rem_euclid(count as isize)) as usize;
-        self.active_buf = next;
+        self.set_active_buf(next);
         self.prefix = PrefixKey::None;
         self.ime_preedit.clear();
         self.need_scroll_to_cursor = true;
@@ -1379,9 +1396,57 @@ impl LzEditorApp {
             format!("バッファ切替 [{}/{}]: {}{}", next + 1, count, name, mode_tag);
     }
 
+    /// Toggle back and forth between the current buffer and the most recently edited buffer (WZ10 `swwin`).
+    fn switch_to_previous_buffer(&mut self) {
+        let count = self.buffers.len();
+        if count <= 1 {
+            self.status_message =
+                "開いているバッファは1件です（ESCファイラーから複数ファイルを開けます）"
+                    .to_string();
+            return;
+        }
+        let target = match self.prev_active_buf {
+            Some(prev) if prev < count && prev != self.active_buf => prev,
+            _ => (self.active_buf + 1) % count,
+        };
+        self.set_active_buf(target);
+        self.prefix = PrefixKey::None;
+        self.ime_preedit.clear();
+        self.need_scroll_to_cursor = true;
+        if self.cur_slot().markdown_view {
+            self.cur_slot_mut().md_scroll_dirty = true;
+        }
+        let name = self.cur_buf().display_name();
+        let mode_tag = if self.cur_slot().markdown_view {
+            " [VIEW]"
+        } else {
+            ""
+        };
+        self.status_message = format!(
+            "直前バッファへ切替 [{}/{}]: {}{}",
+            target + 1,
+            count,
+            name,
+            mode_tag
+        );
+    }
+
+    /// Open the interactive Buffer List modal (WZ10 `window`).
+    fn open_buffer_list_modal(&mut self) {
+        self.prefix = PrefixKey::None;
+        self.ime_preedit.clear();
+        self.open_menu = None;
+        self.show_help = false;
+        self.show_about = false;
+        self.show_settings = false;
+        self.filer_modal = Some(FilerModal::BufferList {
+            selected: self.active_buf.min(self.buffers.len().saturating_sub(1)),
+        });
+    }
+
     fn switch_buffer_to(&mut self, idx: usize) {
         if idx < self.buffers.len() {
-            self.active_buf = idx;
+            self.set_active_buf(idx);
             self.prefix = PrefixKey::None;
             self.ime_preedit.clear();
             self.need_scroll_to_cursor = true;
@@ -1959,7 +2024,13 @@ impl LzEditorApp {
     }
 
     fn close_current_buffer(&mut self) {
-        let idx = self.active_buf;
+        self.close_buffer_at(self.active_buf);
+    }
+
+    fn close_buffer_at(&mut self, idx: usize) {
+        if idx >= self.buffers.len() {
+            return;
+        }
         if self.buffers[idx].buffer.dirty {
             let name = self.buffers[idx].buffer.display_name();
             self.open_menu = None;
@@ -2039,13 +2110,28 @@ impl LzEditorApp {
         if self.buffers.len() <= 1 {
             self.buffers[0] = BufferSlot::new(TextBuffer::new());
             self.active_buf = 0;
+            self.prev_active_buf = None;
             self.split_secondary_buf = 0;
             self.need_scroll_to_cursor = true;
             self.status_message = format!("バッファを閉じました ({closed_name}) -> 新規 [無題]");
         } else {
             self.buffers.remove(idx);
-            if self.active_buf >= self.buffers.len() {
+            if self.active_buf > idx {
+                self.active_buf -= 1;
+            } else if self.active_buf >= self.buffers.len() {
                 self.active_buf = self.buffers.len() - 1;
+            }
+            self.prev_active_buf = self.prev_active_buf.and_then(|p| {
+                if p == idx {
+                    None
+                } else if p > idx {
+                    Some(p - 1)
+                } else {
+                    Some(p)
+                }
+            });
+            if self.prev_active_buf == Some(self.active_buf) {
+                self.prev_active_buf = None;
             }
             if self.split_secondary_buf >= self.buffers.len() {
                 self.split_secondary_buf = self.buffers.len() - 1;
@@ -2342,6 +2428,21 @@ impl LzEditorApp {
             self.search.search_origin = (self.cur_buf().cursor_line, self.cur_buf().cursor_col);
         }
 
+        // WZ10 `replace-area`: auto-enable "replace in selection" when opening Replace with an active selection
+        let active_sel = self.cur_buf().selection_range();
+        if replace_mode {
+            if let Some(range) = active_sel {
+                self.search.selection_scope = Some(range);
+                self.search.replace_in_selection = true;
+            } else if !was_open {
+                self.search.selection_scope = None;
+                self.search.replace_in_selection = false;
+            }
+        } else {
+            self.search.selection_scope = None;
+            self.search.replace_in_selection = false;
+        }
+
         self.search.open = true;
         self.search.replace_mode = replace_mode;
         self.search.highlight_active = true;
@@ -2354,13 +2455,20 @@ impl LzEditorApp {
         self.search.select_all_on_focus = true;
 
         let active_idx = self.active_buf;
+        self.search.invalidate_cache();
         self.search
             .ensure_matches(active_idx, &self.buffers[active_idx].buffer);
 
         if replace_mode {
-            self.status_message =
-                "置換 (^Q^A / Ctrl+H): Enterで1件置換  Ctrl+Enterで全置換  ^Lで次へ  ESCで閉じる"
-                    .to_string();
+            if self.search.replace_in_selection {
+                self.status_message =
+                    "置換 [選択範囲内] (^Q^A / Ctrl+H): Enterで1件置換  Ctrl+Enterで全置換  ESCで閉じる"
+                        .to_string();
+            } else {
+                self.status_message =
+                    "置換 (^Q^A / Ctrl+H): Enterで1件置換  Ctrl+Enterで全置換  ^Lで次へ  ESCで閉じる"
+                        .to_string();
+            }
         } else {
             self.status_message =
                 "検索 (^Q^F / Ctrl+F): Enterで次を検索  ^Lで連続検索  ESCで閉じる".to_string();
@@ -2370,6 +2478,8 @@ impl LzEditorApp {
     fn close_search_bar(&mut self, ctx: &egui::Context) {
         self.search.open = false;
         self.search.highlight_active = false;
+        self.search.replace_in_selection = false;
+        self.search.selection_scope = None;
         self.search.focus_target = None;
         self.search.select_all_on_focus = false;
         ctx.memory_mut(|m| {
@@ -2508,12 +2618,23 @@ impl LzEditorApp {
 
         let matched = self.search.matches()[hit_idx];
         let replacement = self.search.replacement.clone();
+        let old_char_len = matched.end_col.saturating_sub(matched.start_col);
+        let new_char_len = replacement.chars().count();
         let (end_line, end_col) = self.buffers[active_idx].buffer.replace_in_line(
             matched.line,
             matched.start_byte,
             matched.end_byte,
             &replacement,
         );
+
+        // Keep selection_scope end column accurate when replacing on the scope's ending line
+        if let Some(((sl, sc), (el, ec))) = self.search.selection_scope {
+            if matched.line == el {
+                let delta = new_char_len as isize - old_char_len as isize;
+                let new_ec = (ec as isize + delta).max(0) as usize;
+                self.search.selection_scope = Some(((sl, sc), (el, new_ec)));
+            }
+        }
 
         self.search.invalidate_cache();
         self.search
@@ -2532,7 +2653,7 @@ impl LzEditorApp {
                 self.need_scroll_to_cursor = true;
                 let wrap_note = if wrapped { " [先頭へ折り返し]" } else { "" };
                 self.status_message = format!(
-                    "1件置換しました (次: {}/{}件){}",
+                    "1件置換しました (次: {} / {}){}",
                     index + 1,
                     total,
                     wrap_note
@@ -2564,12 +2685,33 @@ impl LzEditorApp {
             .map(|m| (m.line, m.start_byte, m.end_byte))
             .collect();
 
+        let in_selection = self.search.active_scope().is_some();
+
         if ranges.is_empty() {
-            self.status_message = format!("見つかりません: \"{}\"", self.search.query);
+            self.status_message = if in_selection {
+                format!("選択範囲内に見つかりません: \"{}\"", self.search.query)
+            } else {
+                format!("見つかりません: \"{}\"", self.search.query)
+            };
             return;
         }
 
         let replacement = self.search.replacement.clone();
+        let new_char_len = replacement.chars().count();
+        if let Some(((sl, sc), (el, ec))) = self.search.selection_scope {
+            if in_selection {
+                let mut total_delta: isize = 0;
+                for m in self.search.matches() {
+                    if m.line == el {
+                        let old_len = m.end_col.saturating_sub(m.start_col);
+                        total_delta += new_char_len as isize - old_len as isize;
+                    }
+                }
+                let new_ec = (ec as isize + total_delta).max(0) as usize;
+                self.search.selection_scope = Some(((sl, sc), (el, new_ec)));
+            }
+        }
+
         let count = self.buffers[active_idx]
             .buffer
             .replace_all_matches(&ranges, &replacement);
@@ -2578,8 +2720,11 @@ impl LzEditorApp {
         self.search
             .ensure_matches(active_idx, &self.buffers[active_idx].buffer);
         self.need_scroll_to_cursor = true;
-        self.status_message =
-            format!("全置換完了: {count}件を置換しました (編集メニューから元に戻せます)");
+        self.status_message = if in_selection {
+            format!("選択範囲内を全置換完了: {count}件を置換しました (編集メニューから元に戻せます)")
+        } else {
+            format!("全置換完了: {count}件を置換しました (編集メニューから元に戻せます)")
+        };
     }
 
     // --- Menu Bar Model & Actions ---
@@ -2794,6 +2939,18 @@ impl LzEditorApp {
                     action: MenuAction::NextBuffer,
                     enabled: self.buffers.len() > 1,
                 },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("直前のバッファへ往復切替"),
+                    shortcut: "Ctrl+Tab",
+                    action: MenuAction::PreviousBuffer,
+                    enabled: self.buffers.len() > 1,
+                },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("バッファ一覧..."),
+                    shortcut: "Ctrl+B",
+                    action: MenuAction::BufferList,
+                    enabled: true,
+                },
                 MenuEntry::Separator,
                 MenuEntry::Item {
                     label: Cow::Borrowed(if self.config.show_newline {
@@ -2922,6 +3079,15 @@ impl LzEditorApp {
                     self.enter_editor();
                 }
                 self.switch_buffer_step(1);
+            }
+            MenuAction::PreviousBuffer => {
+                if self.mode != AppMode::Editor {
+                    self.enter_editor();
+                }
+                self.switch_to_previous_buffer();
+            }
+            MenuAction::BufferList => {
+                self.open_buffer_list_modal();
             }
             MenuAction::ToggleShowNewline => self.set_show_newline(!self.config.show_newline),
             MenuAction::ToggleShowWhitespace => {
@@ -3796,6 +3962,20 @@ impl LzEditorApp {
                                 }
                                 true
                             }
+                            // Quick toggle between current and most recently edited buffer (WZ10 swwin): Ctrl+Tab
+                            Key::Tab => {
+                                if modifiers.shift {
+                                    self.switch_buffer_step(-1);
+                                } else {
+                                    self.switch_to_previous_buffer();
+                                }
+                                true
+                            }
+                            // Buffer List modal (WZ10 window): Ctrl+B
+                            Key::B => {
+                                self.open_buffer_list_modal();
+                                return;
+                            }
                             // Delete current line: Ctrl+Y
                             Key::Y => {
                                 if !in_md_view {
@@ -4486,6 +4666,14 @@ impl LzEditorApp {
     }
 
     fn render_status_bar(&mut self, ctx: &egui::Context) {
+        if self.mode == AppMode::Editor
+            && (self.search.open || self.search.highlight_active)
+            && !self.search.query.is_empty()
+        {
+            let active_idx = self.active_buf;
+            self.search
+                .ensure_matches(active_idx, &self.buffers[active_idx].buffer);
+        }
         let mut switch_next_clicked = false;
         let mut toggle_md_clicked = false;
         let mut font_cmd: Option<i8> = None;
@@ -4615,6 +4803,35 @@ impl LzEditorApp {
                                             .color(STATUS_BADGE_FG),
                                     );
                                 });
+                        }
+
+                        // Real-time search match counter badge (WZ10 NFIND: e.g. `5 / 12`)
+                        if self.search.open || self.search.highlight_active {
+                            if let Some(counter) = self.search.match_counter_text() {
+                                ui.add_space(6.0);
+                                let no_hits = self.search.matches().is_empty();
+                                let label_prefix = if self.search.active_scope().is_some() {
+                                    "選択検索"
+                                } else {
+                                    "検索"
+                                };
+                                let badge_color = if no_hits { TEXT_AMBER } else { TEXT_CYAN };
+                                egui::Frame::NONE
+                                    .fill(BG_NAVY)
+                                    .stroke(Stroke::new(1.0_f32, badge_color))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{label_prefix} {counter}"
+                                            ))
+                                            .font(FontId::monospace(12.0))
+                                            .strong()
+                                            .color(badge_color),
+                                        );
+                                    });
+                            }
                         }
 
                         // Status message (truncated so right-aligned controls never clip)
@@ -4849,15 +5066,18 @@ impl LzEditorApp {
         }
     }
 
-    /// Compact multi-buffer strip displayed under the status bar in Editor mode when 2+ files are open.
+    /// Compact multi-buffer tab bar (WZ10 `tabf` / `mdicls` style) displayed under the status bar
+    /// in Editor mode when 2+ buffers are open. Hidden when only 1 buffer is open to save vertical space.
     fn render_buffer_strip(&mut self, ctx: &egui::Context) {
         if self.mode != AppMode::Editor || self.buffers.len() < 2 {
             return;
         }
         let mut selected_idx: Option<usize> = None;
+        let mut close_idx: Option<usize> = None;
+        let mut open_list = false;
 
         egui::TopBottomPanel::top("buffer_strip")
-            .exact_height(24.0)
+            .exact_height(26.0)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_TAB_BAR)
@@ -4866,53 +5086,137 @@ impl LzEditorApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new("^W バッファ:")
-                            .font(FontId::monospace(12.0))
-                            .color(TEXT_DIM_CYAN),
-                    );
-                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                    for (idx, slot) in self.buffers.iter().enumerate() {
-                        let is_active = idx == self.active_buf;
-                        let dirty_mark = if slot.buffer.dirty { "*" } else { "" };
-                        let view_mark = if slot.markdown_view { "[V]" } else { "" };
-                        let title = format!(
-                            "{}:{}{}{}",
-                            idx + 1,
-                            slot.buffer.display_name(),
-                            dirty_mark,
-                            view_mark
-                        );
-                        let resp = ui.add(
+                    if ui
+                        .add(
                             egui::Button::new(
-                                egui::RichText::new(title)
-                                    .font(FontId::monospace(12.5))
-                                    .color(if is_active {
-                                        TEXT_WHITE
-                                    } else {
-                                        TEXT_DIM_CYAN
-                                    }),
+                                egui::RichText::new("一覧 ^B")
+                                    .font(FontId::monospace(11.5))
+                                    .color(TEXT_CYAN),
                             )
-                            .fill(if is_active {
-                                BG_TAB_ACTIVE
-                            } else {
-                                BG_TAB_INACTIVE
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if is_active { TEXT_CYAN } else { GUTTER_SEP },
-                            ))
+                            .fill(BG_TAB_INACTIVE)
+                            .stroke(Stroke::new(1.0_f32, BORDER_BLUE))
                             .corner_radius(CornerRadius::same(2)),
-                        );
-                        if resp.clicked() {
-                            selected_idx = Some(idx);
-                        }
+                        )
+                        .on_hover_text("バッファ一覧モーダルを開く (Ctrl+B / Ctrl+Tab で直前バッファ往復)")
+                        .clicked()
+                    {
+                        open_list = true;
                     }
+
+                    ui.add_space(2.0);
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("lz_buffer_tab_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (idx, slot) in self.buffers.iter().enumerate() {
+                                    let is_active = idx == self.active_buf;
+                                    let is_dirty = slot.buffer.dirty;
+                                    let dirty_mark = if is_dirty { "*" } else { "" };
+                                    let view_mark = if slot.markdown_view { "[V]" } else { "" };
+                                    let title = format!(
+                                        "{}:{}{}{}",
+                                        idx + 1,
+                                        slot.buffer.display_name(),
+                                        dirty_mark,
+                                        view_mark
+                                    );
+                                    let hover_info = match &slot.buffer.file_path {
+                                        Some(p) => format!(
+                                            "{} ({}){}",
+                                            p.display(),
+                                            slot.buffer.encoding,
+                                            if is_dirty { " [未保存]" } else { "" }
+                                        ),
+                                        None => format!(
+                                            "[無題] ({}){}",
+                                            slot.buffer.encoding,
+                                            if is_dirty { " [未保存]" } else { "" }
+                                        ),
+                                    };
+
+                                    if is_active {
+                                        let mut title_rt = egui::RichText::new(title)
+                                            .font(FontId::monospace(12.5))
+                                            .color(if is_dirty { TEXT_AMBER } else { TEXT_WHITE });
+                                        if is_dirty {
+                                            title_rt = title_rt.strong();
+                                        }
+                                        egui::Frame::NONE
+                                            .fill(BG_TAB_ACTIVE)
+                                            .stroke(Stroke::new(1.0_f32, TEXT_CYAN))
+                                            .corner_radius(CornerRadius::same(2))
+                                            .inner_margin(egui::Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let label_resp = ui
+                                                        .add(
+                                                            egui::Label::new(title_rt)
+                                                                .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_text(hover_info);
+                                                    if label_resp.clicked() {
+                                                        selected_idx = Some(idx);
+                                                    }
+                                                    let close_resp = ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("×")
+                                                                    .font(FontId::monospace(12.0))
+                                                                    .strong()
+                                                                    .color(TEXT_WHITE),
+                                                            )
+                                                            .fill(Color32::TRANSPARENT)
+                                                            .stroke(Stroke::NONE)
+                                                            .min_size(Vec2::new(16.0, 16.0)),
+                                                        )
+                                                        .on_hover_text(
+                                                            "このタブを閉じる (^Q^C / ^K^Q)",
+                                                        );
+                                                    if close_resp.clicked() {
+                                                        close_idx = Some(idx);
+                                                    }
+                                                });
+                                            });
+                                    } else {
+                                        let mut title_rt = egui::RichText::new(title)
+                                            .font(FontId::monospace(12.5))
+                                            .color(if is_dirty {
+                                                TEXT_AMBER
+                                            } else {
+                                                TEXT_DIM_CYAN
+                                            });
+                                        if is_dirty {
+                                            title_rt = title_rt.strong();
+                                        }
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(title_rt)
+                                                    .fill(BG_TAB_INACTIVE)
+                                                    .stroke(Stroke::new(1.0_f32, GUTTER_SEP))
+                                                    .corner_radius(CornerRadius::same(2)),
+                                            )
+                                            .on_hover_text(hover_info);
+                                        if resp.clicked() {
+                                            selected_idx = Some(idx);
+                                        }
+                                    }
+                                }
+                            });
+                        });
                 });
             });
 
-        if let Some(idx) = selected_idx {
+        if open_list {
+            self.open_buffer_list_modal();
+        } else if let Some(idx) = close_idx {
+            self.close_buffer_at(idx);
+        } else if let Some(idx) = selected_idx {
             self.switch_buffer_to(idx);
         }
     }
@@ -5257,10 +5561,13 @@ impl LzEditorApp {
             .ensure_matches(active_idx, &self.buffers[active_idx].buffer);
 
         let match_total = self.search.matches().len();
-        let current_match_idx = self.search.current_match;
         let is_replace = self.search.replace_mode;
         let case_sensitive = self.search.case_sensitive;
+        let in_selection = self.search.replace_in_selection;
+        let can_toggle_selection =
+            self.search.selection_scope.is_some() || self.buffers[active_idx].buffer.has_selection();
         let query_empty = self.search.query.is_empty();
+        let counter_display = self.search.match_counter_text();
 
         let mut find_changed = false;
         let mut trigger_next = false;
@@ -5269,6 +5576,7 @@ impl LzEditorApp {
         let mut trigger_replace_all = false;
         let mut trigger_toggle_case = false;
         let mut trigger_toggle_replace = false;
+        let mut trigger_toggle_in_selection = false;
         let mut trigger_close = false;
 
         let panel_border = if is_replace { TEXT_AMBER } else { TEXT_CYAN };
@@ -5350,15 +5658,11 @@ impl LzEditorApp {
                         find_resp.request_focus();
                     }
 
-                    // Match count indicator
-                    let (count_text, count_color) = if query_empty {
-                        ("  -  ".to_string(), TEXT_DIM_CYAN)
-                    } else if match_total == 0 {
-                        ("0件".to_string(), TEXT_AMBER)
-                    } else if let Some(idx) = current_match_idx {
-                        (format!("{}/{}件", idx + 1, match_total), TEXT_CYAN)
-                    } else {
-                        (format!("{match_total}件"), TEXT_CYAN)
+                    // Match count indicator (`current / total`, e.g. `5 / 12`)
+                    let (count_text, count_color) = match &counter_display {
+                        None => ("- / -".to_string(), TEXT_DIM_CYAN),
+                        Some(s) if match_total == 0 => (s.clone(), TEXT_AMBER),
+                        Some(s) => (s.clone(), TEXT_CYAN),
                     };
                     egui::Frame::NONE
                         .fill(BG_NAVY)
@@ -5585,6 +5889,40 @@ impl LzEditorApp {
                             trigger_replace_all = true;
                         }
 
+                        // Replace-in-selection toggle (WZ10 replace-area)
+                        let (sel_fill, sel_fg, sel_stroke) = if in_selection {
+                            (STATUS_BADGE_FILER_BG, STATUS_BADGE_FG, TEXT_AMBER)
+                        } else {
+                            (BG_TAB_INACTIVE, TEXT_DIM_CYAN, BORDER_BLUE)
+                        };
+                        let sel_label = if in_selection {
+                            "[✓]選択範囲内"
+                        } else {
+                            "[ ]選択範囲内"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_toggle_selection || in_selection,
+                                egui::Button::new(
+                                    egui::RichText::new(sel_label)
+                                        .font(FontId::monospace(12.0))
+                                        .strong()
+                                        .color(sel_fg),
+                                )
+                                .fill(sel_fill)
+                                .stroke(Stroke::new(1.0_f32, sel_stroke))
+                                .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text(if in_selection {
+                                "選択範囲内のみ置換: ON (クリックで文書全体へ切替)"
+                            } else {
+                                "選択範囲内のみ置換: OFF (範囲選択して置換を開くと自動ON)"
+                            })
+                            .clicked()
+                        {
+                            trigger_toggle_in_selection = true;
+                        }
+
                         if ui.available_width() > 170.0 {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -5610,9 +5948,28 @@ impl LzEditorApp {
             self.search.invalidate_cache();
             self.search_incremental();
         }
+        if trigger_toggle_in_selection {
+            if self.search.replace_in_selection {
+                self.search.replace_in_selection = false;
+            } else {
+                if self.search.selection_scope.is_none() {
+                    self.search.selection_scope = self.cur_buf().selection_range();
+                }
+                if self.search.selection_scope.is_some() {
+                    self.search.replace_in_selection = true;
+                }
+            }
+            self.search.invalidate_cache();
+            self.search_incremental();
+        }
         if trigger_toggle_replace {
             self.search.replace_mode = !self.search.replace_mode;
             if self.search.replace_mode {
+                if let Some(range) = self.cur_buf().selection_range() {
+                    self.search.selection_scope = Some(range);
+                    self.search.replace_in_selection = true;
+                    self.search.invalidate_cache();
+                }
                 self.search.focus_target = Some(if self.search.query.is_empty() {
                     SearchFocus::Find
                 } else {
@@ -5620,6 +5977,9 @@ impl LzEditorApp {
                 });
                 self.search.select_all_on_focus = true;
             } else {
+                self.search.replace_in_selection = false;
+                self.search.selection_scope = None;
+                self.search.invalidate_cache();
                 self.search.focus_target = Some(SearchFocus::Find);
             }
         }
@@ -7450,11 +7810,13 @@ impl LzEditorApp {
                         ("Ctrl+R / PageUp / PageDown", "ページ上下スクロール"),
                         ("Ctrl+Q → F / Ctrl+F", "検索バーを表示 (Enter:次 / Shift+Enter:前 / ESC:閉じる)"),
                         ("Ctrl+L / Ctrl+Shift+L", "連続検索 (次を検索 / 前を検索)"),
-                        ("Ctrl+Q → A / Ctrl+H", "検索・置換バーを表示 (Enter:1件置換 / Ctrl+Enter:全置換)"),
+                        ("Ctrl+Q → A / Ctrl+H", "検索・置換バーを表示 (Enter:1件置換 / Ctrl+Enter:全置換 / 範囲選択時は自動で選択範囲内のみ)"),
                         ("Ctrl+Y / F6", "現在行の削除"),
                         ("Ctrl+G / Delete / BackSpace", "1文字削除 (選択中は範囲・矩形一括削除)"),
                         ("F2 / F3", "新規バッファ作成 / ファイルを開く"),
-                        ("Ctrl+W / Ctrl+Shift+W", "複数バッファ（裏画面）切替"),
+                        ("Ctrl+W / Ctrl+Shift+W", "複数バッファ（裏画面）順次切替"),
+                        ("Ctrl+Tab", "直前に編集していたバッファと現在のバッファを往復切替"),
+                        ("Ctrl+B", "バッファ一覧モーダルを表示 (↑/↓+Enter または 1-9 で切替)"),
                         ("Ctrl+P / Ctrl+K → V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
                         ("Ctrl+K → D / F10", "上書き保存 / 保存ダイアログ"),
@@ -9093,6 +9455,252 @@ impl LzEditorApp {
                     self.status_message = "印刷をキャンセルしました".to_string();
                 }
             }
+
+            FilerModal::BufferList { selected } => {
+                ctx.output_mut(|o| {
+                    o.ime = None;
+                });
+                let screen_rect = ctx.screen_rect();
+                egui::Area::new(egui::Id::new("lz_buffer_list_backdrop"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen_rect.min)
+                    .show(ctx, |ui| {
+                        let (_rect, _resp) =
+                            ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                        ui.painter().rect_filled(
+                            screen_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(4, 12, 30, 140),
+                        );
+                    });
+
+                let count = self.buffers.len();
+                if count == 0 {
+                    keep_modal = false;
+                } else {
+                    if *selected >= count {
+                        *selected = count - 1;
+                    }
+
+                    let mut jump_to: Option<usize> = None;
+                    let mut do_cancel = false;
+
+                    // Keyboard navigation inside Buffer List modal
+                    let (
+                        key_up,
+                        key_down,
+                        key_home,
+                        key_end,
+                        key_enter,
+                        key_esc,
+                        digit_jump,
+                    ) = ctx.input(|i| {
+                        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                        let plain = !ctrl && !i.modifiers.alt;
+                        let up = i.key_pressed(Key::ArrowUp)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::E));
+                        let down = i.key_pressed(Key::ArrowDown)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::X));
+                        let home = i.key_pressed(Key::Home);
+                        let end = i.key_pressed(Key::End);
+                        let enter = i.key_pressed(Key::Enter)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::M));
+                        let esc = i.key_pressed(Key::Escape);
+                        let mut digit = None;
+                        if plain {
+                            let digit_keys = [
+                                (Key::Num1, 0usize),
+                                (Key::Num2, 1),
+                                (Key::Num3, 2),
+                                (Key::Num4, 3),
+                                (Key::Num5, 4),
+                                (Key::Num6, 5),
+                                (Key::Num7, 6),
+                                (Key::Num8, 7),
+                                (Key::Num9, 8),
+                            ];
+                            for (dk, idx) in digit_keys {
+                                if i.key_pressed(dk) {
+                                    digit = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        (up, down, home, end, enter, esc, digit)
+                    });
+
+                    if key_up {
+                        *selected = if *selected == 0 {
+                            count - 1
+                        } else {
+                            *selected - 1
+                        };
+                    } else if key_down {
+                        *selected = (*selected + 1) % count;
+                    } else if key_home {
+                        *selected = 0;
+                    } else if key_end {
+                        *selected = count - 1;
+                    }
+
+                    if let Some(d_idx) = digit_jump {
+                        if d_idx < count {
+                            jump_to = Some(d_idx);
+                        }
+                    } else if key_enter {
+                        jump_to = Some(*selected);
+                    } else if key_esc {
+                        do_cancel = true;
+                    }
+
+                    let active_idx = self.active_buf;
+                    let prev_idx = self.prev_active_buf;
+
+                    egui::Window::new("バッファ一覧 (Ctrl+B)")
+                        .collapsible(false)
+                        .resizable(false)
+                        .order(egui::Order::Foreground)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .frame(
+                            egui::Frame::window(&ctx.style())
+                                .fill(STATUS_BG)
+                                .stroke(Stroke::new(1.5_f32, TEXT_CYAN))
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.set_min_width(540.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "開いているバッファ: {count}件  (↑/↓:選択  Enter:切替  1-9:番号切替  ESC:閉じる)"
+                                ))
+                                .font(FontId::monospace(12.0))
+                                .color(TEXT_DIM_CYAN),
+                            );
+                            ui.add_space(8.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("lz_buffer_list_scroll")
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, slot) in self.buffers.iter().enumerate() {
+                                        let is_sel = idx == *selected;
+                                        let is_active = idx == active_idx;
+                                        let is_prev = prev_idx == Some(idx);
+                                        let is_dirty = slot.buffer.dirty;
+                                        let marker = if is_active {
+                                            "▶"
+                                        } else if is_prev {
+                                            "⇄"
+                                        } else {
+                                            " "
+                                        };
+                                        let dirty_str = if is_dirty { "*" } else { " " };
+                                        let view_str = if slot.markdown_view { " [VIEW]" } else { "" };
+                                        let eol = if slot.buffer.line_ending == "\r\n" {
+                                            "CRLF"
+                                        } else {
+                                            "LF"
+                                        };
+                                        let row_text = format!(
+                                            "{} {:>2}: {} {}{}   [{:>9} {:<4}  {:>5}行]",
+                                            marker,
+                                            idx + 1,
+                                            dirty_str,
+                                            slot.buffer.display_name(),
+                                            view_str,
+                                            slot.buffer.encoding,
+                                            eol,
+                                            slot.buffer.lines.len(),
+                                        );
+                                        let mut rt = egui::RichText::new(row_text)
+                                            .font(FontId::monospace(13.0))
+                                            .color(if is_sel {
+                                                if is_dirty {
+                                                    TEXT_AMBER
+                                                } else {
+                                                    TEXT_WHITE
+                                                }
+                                            } else if is_dirty {
+                                                TEXT_AMBER
+                                            } else if is_active {
+                                                TEXT_CYAN
+                                            } else {
+                                                TEXT_DIM_CYAN
+                                            });
+                                        if is_sel || is_dirty {
+                                            rt = rt.strong();
+                                        }
+                                        let resp = ui.add_sized(
+                                            [ui.available_width(), 24.0],
+                                            egui::Button::new(rt)
+                                                .fill(if is_sel {
+                                                    BG_TAB_ACTIVE
+                                                } else {
+                                                    BG_NAVY
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if is_sel { TEXT_CYAN } else { GUTTER_SEP },
+                                                ))
+                                                .corner_radius(CornerRadius::same(2)),
+                                        );
+                                        if resp.hovered() {
+                                            *selected = idx;
+                                        }
+                                        if resp.clicked() {
+                                            jump_to = Some(idx);
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("切替 (Enter)")
+                                                .font(FontId::monospace(12.5))
+                                                .strong()
+                                                .color(TEXT_CYAN),
+                                        )
+                                        .fill(BG_TAB_ACTIVE)
+                                        .stroke(Stroke::new(1.0_f32, TEXT_CYAN))
+                                        .corner_radius(CornerRadius::same(2)),
+                                    )
+                                    .clicked()
+                                {
+                                    jump_to = Some(*selected);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("閉じる (ESC)")
+                                                .font(FontId::monospace(12.5))
+                                                .color(TEXT_WHITE),
+                                        )
+                                        .fill(BG_TAB_INACTIVE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_BLUE))
+                                        .corner_radius(CornerRadius::same(2)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+
+                    if let Some(target_idx) = jump_to {
+                        keep_modal = false;
+                        if self.mode != AppMode::Editor {
+                            self.enter_editor();
+                        }
+                        self.switch_buffer_to(target_idx);
+                    } else if do_cancel {
+                        keep_modal = false;
+                    }
+                }
+            }
         }
 
         if keep_modal {
@@ -10611,6 +11219,7 @@ mod tests {
             mode: AppMode::Editor,
             buffers: vec![BufferSlot::new(buf)],
             active_buf: 0,
+            prev_active_buf: None,
             filer: FilerState::new(std::env::temp_dir()),
             prefix: PrefixKey::None,
             status_message: String::new(),
@@ -14072,6 +14681,195 @@ Ta8 Dl- Dc+ Dt- De+ Ei+ RO-
         assert!(ro_app.read_only);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v070_mru_previous_buffer_toggle_and_close_adjustment() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let send_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.handle_events(ctx);
+            });
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.file_path = Some(PathBuf::from("/tmp/a.txt"));
+        app.buffers[0].buffer.dirty = false;
+
+        for name in ["/tmp/b.txt", "/tmp/c.txt"] {
+            let mut b = TextBuffer::new();
+            b.file_path = Some(PathBuf::from(name));
+            b.dirty = false;
+            app.buffers.push(BufferSlot::new(b));
+        }
+
+        // Switch 0 -> 2
+        app.switch_buffer_to(2);
+        assert_eq!(app.active_buf, 2);
+        assert_eq!(app.prev_active_buf, Some(0));
+
+        // Ctrl+Tab toggles 2 -> 0 -> 2
+        send_key(&mut app, Key::Tab, egui::Modifiers::CTRL);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.prev_active_buf, Some(2));
+
+        send_key(&mut app, Key::Tab, egui::Modifiers::CTRL);
+        assert_eq!(app.active_buf, 2);
+        assert_eq!(app.prev_active_buf, Some(0));
+
+        // Close buffer 0 cleanly -> active_buf shifts 2 -> 1, prev_active_buf cleared
+        app.close_buffer_at(0);
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.prev_active_buf, None);
+
+        // Ctrl+Tab with prev_active_buf == None falls back to other buffer (1 -> 0) and records prev
+        send_key(&mut app, Key::Tab, egui::Modifiers::CTRL);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.prev_active_buf, Some(1));
+    }
+
+    #[test]
+    fn test_v070_buffer_list_modal_navigation_and_tab_bar_render() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+        let run_with_events = |app: &mut LzEditorApp, events: Vec<Event>| {
+            let raw = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.handle_events(ctx);
+                app.render_menu_bar(ctx);
+                app.render_status_bar(ctx);
+                app.render_buffer_strip(ctx);
+                app.render_filer_modal(ctx);
+            });
+        };
+        let key_ev = |key: Key, modifiers: egui::Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.file_path = Some(PathBuf::from("/tmp/alpha.txt"));
+        app.buffers[0].buffer.dirty = true;
+
+        // 1 buffer: render_buffer_strip runs cleanly (hidden)
+        run_with_events(&mut app, vec![]);
+
+        let mut b2 = TextBuffer::new();
+        b2.file_path = Some(PathBuf::from("/tmp/beta.def"));
+        b2.encoding = "Shift_JIS";
+        b2.line_ending = "\r\n";
+        b2.dirty = false;
+        app.buffers.push(BufferSlot::new(b2));
+
+        let mut b3 = TextBuffer::new();
+        b3.file_path = Some(PathBuf::from("/tmp/gamma.rs"));
+        b3.dirty = true;
+        app.buffers.push(BufferSlot::new(b3));
+
+        // Ctrl+B opens BufferList modal with current active_buf (0) selected
+        run_with_events(&mut app, vec![key_ev(Key::B, egui::Modifiers::CTRL)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::BufferList { selected: 0 })
+        ));
+
+        // ArrowDown moves selection to 1
+        run_with_events(&mut app, vec![key_ev(Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::BufferList { selected: 1 })
+        ));
+
+        // Enter jumps to buffer 1 and closes modal
+        run_with_events(&mut app, vec![key_ev(Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.filer_modal.is_none());
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.prev_active_buf, Some(0));
+
+        // Re-open Ctrl+B and press ESC -> closes without switching
+        run_with_events(&mut app, vec![key_ev(Key::B, egui::Modifiers::CTRL)]);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::BufferList { selected: 1 })
+        ));
+        run_with_events(&mut app, vec![key_ev(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.filer_modal.is_none());
+        assert_eq!(app.active_buf, 1);
+    }
+
+    #[test]
+    fn test_v070_replace_in_selection_auto_enable_and_match_counter() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0)));
+
+        let mut app = make_test_app();
+        app.cur_buf_mut().lines = vec![
+            "foo line 0".to_string(),
+            "foo line 1 foo".to_string(),
+            "foo line 2".to_string(),
+            "foo line 3".to_string(),
+        ];
+        app.cur_buf_mut().revision += 1;
+
+        // Select lines 1..2
+        app.cur_buf_mut().set_cursor(1, 0);
+        app.cur_buf_mut().begin_selection();
+        app.cur_buf_mut().set_cursor(2, 10);
+        assert_eq!(app.cur_buf().selection_range(), Some(((1, 0), (2, 10))));
+
+        // Opening replace bar with active selection auto-enables replace_in_selection
+        app.open_search_bar(true);
+        assert!(app.search.open);
+        assert!(app.search.replace_mode);
+        assert!(app.search.replace_in_selection);
+        assert_eq!(app.search.selection_scope, Some(((1, 0), (2, 10))));
+
+        app.search.query = "foo".to_string();
+        app.search.replacement = "BAR".to_string();
+        app.search.invalidate_cache();
+        app.search_incremental();
+
+        // Only 3 matches inside lines 1..2 (lines 0 and 3 are excluded)
+        assert_eq!(app.search.matches().len(), 3);
+        assert_eq!(app.search.match_counter_text().as_deref(), Some("1 / 3"));
+
+        // Headless render of status bar + search bar succeeds with active counter
+        let raw = egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            app.render_status_bar(ctx);
+            app.render_search_bar(ctx);
+        });
+
+        // Replace All only affects the selected lines (1 and 2)
+        app.replace_all();
+        assert_eq!(app.cur_buf().lines[0], "foo line 0");
+        assert_eq!(app.cur_buf().lines[1], "BAR line 1 BAR");
+        assert_eq!(app.cur_buf().lines[2], "BAR line 2");
+        assert_eq!(app.cur_buf().lines[3], "foo line 3");
+        assert!(app.status_message.contains("選択範囲内を全置換完了: 3件"));
     }
 }
 
