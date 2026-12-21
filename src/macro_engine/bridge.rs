@@ -846,6 +846,46 @@ impl BufferMacroState {
                 // `#l` / `#54` (^QL): Line commit / restore no-op
                 0
             }
+            88 => {
+                // `#88`: Select Left (選択←)
+                if buf.selection_anchor.is_none() {
+                    buf.begin_selection();
+                    self.block_mode = 2;
+                }
+                buf.move_left();
+                self.ensure_cursor_in_viewport(buf);
+                0
+            }
+            89 => {
+                // `#89`: Select Right (選択→)
+                if buf.selection_anchor.is_none() {
+                    buf.begin_selection();
+                    self.block_mode = 2;
+                }
+                buf.move_right();
+                self.ensure_cursor_in_viewport(buf);
+                0
+            }
+            90 => {
+                // `#90`: Select Up (選択↑)
+                if buf.selection_anchor.is_none() {
+                    buf.begin_selection();
+                    self.block_mode = 2;
+                }
+                buf.move_up();
+                self.ensure_cursor_in_viewport(buf);
+                0
+            }
+            91 => {
+                // `#91`: Select Down (選択↓)
+                if buf.selection_anchor.is_none() {
+                    buf.begin_selection();
+                    self.block_mode = 2;
+                }
+                buf.move_down();
+                self.ensure_cursor_in_viewport(buf);
+                0
+            }
             _ => 0,
         }
     }

@@ -78,6 +78,12 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   - **Compact Multi-Buffer Tab Bar**: Displayed under the status bar when 2+ buffers are open (auto-hidden for a single buffer to preserve vertical space). Dirty buffers appear in **bold** with a `*` indicator; the active tab includes a right-edge `×` close button with unsaved-changes protection, and clicking any tab switches directly.
   - **Mouseless Quick Buffer Switching**: Press `Ctrl+Tab` to toggle back and forth between the current buffer and the most recently edited buffer in one stroke, or press `Ctrl+B` (or `Tools` → `Buffer List...` / click `一覧 ^B`) to open the **Buffer List Modal** showing buffer numbers, dirty flags, filenames, encodings, and line counts with `↑`/`↓` + `Enter` (or `1`–`9`) instant jump.
   - **Real-Time Search Match Counter & Auto Replace-in-Selection**: Shows a live `current / total` counter (e.g., `5 / 12`) both beside the search input and in the status bar during search and continuous search (`Ctrl+L`). Opening Replace (`Ctrl+Q`→`A` / `Ctrl+H`) while text is selected automatically enables **`[✓]選択範囲内` (Replace in Selection)** so 1-by-1 and Replace All operate strictly within the selected range (toggleable anytime).
+- **Keyboard Macro Recording, Playback, History & `VZ.DEF` Export (v0.8.0)**  
+  Inspired by WZ EDITOR 10's keyboard macro workflow, with clean-room safety guards and `MacroVm` interoperability:
+  - **Toggle Recording with `REC` Indicator (`Ctrl+Shift+R`)**: Displays a clickable red **`● REC`** badge (with live operation count) in the status bar while recording basic editing operations (typed text, IME commits, paste, newlines, tabs, backspace/delete, line delete, cursor movement, range/rectangular selection, copy/cut). Modal/dialog interactions, buffer switching, and macro control commands are excluded from recording, and stopping with 0 operations preserves the previously recorded valid macro.
+  - **One-Shot Replay & 10-Entry Macro History (`Ctrl+Shift+P` / `Ctrl+Shift+M`)**: Press `Ctrl+Shift+P` to replay the latest macro immediately, or open the **Macro History Modal** (`Ctrl+Shift+M` / `Tools` → `Keyboard Macro History...`) to browse up to 10 recent macros with operation previews and replay via `↑`/`↓` + `Enter` or `1`–`9`.
+  - **`VZ.DEF` Export to Clipboard (`Ctrl+Shift+E` / `E` in History Modal)**: Serializes any recorded macro into a ready-to-paste `VZ.DEF` `* M` definition (using VZ commands `#<`/`#>`/`#m`/`#h`/`#g`/`#88`–`#91` and `$`-escaped string literals) that `MacroVm` can directly parse and execute, and copies it to the clipboard.
+  - **Select All Shortcut (`Ctrl+Shift+A`)**: Selects the entire active buffer without hijacking VZ's `Ctrl+A` word-left binding; shown in the `Edit` menu and fully recordable/replayable inside keyboard macros (`#^ #b #_` in `VZ.DEF`).
 
 ---
 
@@ -92,6 +98,7 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | Left-drag / `Shift` + Click | Mouse drag range selection / extend selection |
 | `Alt` + Left-drag (`Ctrl+Alt` + Left-drag) / `Alt+Shift` + `↑`/`↓`/`←`/`→` | Rectangular (box) selection by display column |
 | `Ctrl+Shift+←` / `→` | Extend range selection by word |
+| `Ctrl+Shift+A` | Select all text in the active buffer (preserves VZ `Ctrl+A` word-left) |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (supports normal & rectangular selection) |
 | `Ctrl+A` / `Ctrl+←` / `Ctrl+→` / `F7` / `F8` | Move word Left / Right (Japanese & ASCII aware) |
 | `Ctrl+Q` → `S` / `D` (`F4` / `F5` / `Home` / `End`) | Line start / Line end |
@@ -107,6 +114,10 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl+W` (`Ctrl+Shift+W`) | Switch next (previous) buffer sequentially |
 | `Ctrl+Tab` | Toggle between current and most recently edited buffer |
 | `Ctrl+B` | Open Buffer List modal (`↑`/`↓` + `Enter` or `1`–`9` to jump) |
+| `Ctrl+Shift+R` | Start / stop keyboard macro recording (`● REC` badge in status bar) |
+| `Ctrl+Shift+P` | Play back most recently recorded keyboard macro |
+| `Ctrl+Shift+M` | Open Keyboard Macro History modal (`↑`/`↓` + `Enter` or `1`–`9` to play, `E` to export `VZ.DEF`) |
+| `Ctrl+Shift+E` | Export most recently recorded keyboard macro in `VZ.DEF` format to clipboard |
 | `Ctrl+P` / `Ctrl+K` → `V` / `Alt+P` | Toggle Markdown Edit / View mode |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset |
 | `Ctrl+K` → `D` / `F10` | Save / Save As dialog |
@@ -289,7 +300,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 
 ## Roadmap / TODO
 
-### Completed (up to v0.7.0)
+### Completed (up to v0.8.0)
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -304,12 +315,12 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.6.0**: Clean-room VZ-compatible macro engine (Shift-JIS/UTF-8 `.DEF` decoder, lexer, AST, recursive-descent parser, non-blocking coroutine `MacroVm`, and decoupled `EditorBridge` / `BufferMacroState`), CLI macro launch switches (`-d`/`--def`, `-r`/`--read-only`, `+Macro`/`+num`), CJK cell-width (`width_cjk`) alignment, and unmodified execution of classic **`GAME.DEF`**
 - [x] **v0.6.1**: Full `VZ.DEF` `* C` / `* F` / `* O` integration (command labels, 10-split VZ function key guide bar with `Shift` switching, initial option sync), app-layer macro commands & `&g`/`&a` interactive prompts, automatic loading of `~/.config/lz-editor/VZ.DEF` & `config.toml` `def_files`, and Shift-JIS (CP932) load/edit/save roundtrip
 - [x] **v0.7.0**: Compact multi-buffer tab bar (bold `*` dirty indicators, active tab `×` close button with unsaved guard, direct click switching, auto-hidden for 1 buffer), `Ctrl+Tab` MRU previous-buffer toggle, `Ctrl+B` Buffer List modal (`↑`/`↓` + `Enter` / `1`–`9` jump with dirty & encoding columns), real-time `current / total` search match counter in both search bar & status bar, and automatic Replace-in-Selection when opening Replace with an active selection
+- [x] **v0.8.0**: Keyboard macro recording (`Ctrl+Shift+R` with status bar **`● REC`** indicator, IME & selection support, modal/buffer-switch/macro-command safety guards, and 0-op empty-recording protection), one-shot playback (`Ctrl+Shift+P`), 10-entry Macro History modal (`Ctrl+Shift+M` with `↑`/`↓`+`Enter`/`1`–`9` replay and live preview), `VZ.DEF` `* M` clipboard export (`Ctrl+Shift+E` / `E` in modal, directly parseable & executable by `MacroVm`), and VZ-safe Select All shortcut (`Ctrl+Shift+A`, preserving `Ctrl+A` word-left and recordable in macros)
 
 ### Planned
 
 - [ ] **Enhanced regex search & bulk replace** — Regex search and capture-group Replace All support
 - [ ] **Custom external font selection** — Arbitrary `.ttf` / `.otf` font path selection in Settings & `config.toml`
-- [ ] **Simple keyboard macro recording & playback** — Record and replay ad-hoc keystroke sequences
 - [ ] **Automatic Shift_JIS / EUC-JP encoding detection & conversion** — Legacy Japanese encoding detection and conversion
 
 ---

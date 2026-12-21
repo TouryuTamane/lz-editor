@@ -18,6 +18,9 @@ use crate::filer::{
 use crate::ipc::{self, BoundIpcListener, IpcCommand, IpcHandle};
 use crate::macro_engine::ast::{CommandCode, PopupItemAction, PopupMenu};
 use crate::macro_engine::bridge::{command_code_to_num, BufferMacroState, EditorBridge};
+use crate::macro_engine::kbd_macro::{
+    KbdMacroOp, KbdMacroRecorder, StopRecordResult, DEFAULT_EXPORT_MACRO_ID,
+};
 use crate::macro_engine::parser::parse_def_file;
 use crate::macro_engine::vm::{MacroVm, PopupSelectOutcome, VmState};
 use crate::markdown::{parse_markdown, render_markdown_view, MdBlock};
@@ -231,6 +234,10 @@ enum MenuAction {
     NextBuffer,
     PreviousBuffer,
     BufferList,
+    ToggleMacroRecord,
+    PlayLastMacro,
+    MacroHistory,
+    ExportLastMacroDef,
     ToggleShowNewline,
     ToggleShowWhitespace,
     ToggleWordWrap,
@@ -316,6 +323,9 @@ enum FilerModal {
         show_line_numbers: bool,
     },
     BufferList {
+        selected: usize,
+    },
+    MacroHistory {
         selected: usize,
     },
 }
@@ -495,6 +505,10 @@ pub struct LzEditorApp {
     split_active_pane: usize,
     split_secondary_buf: usize,
     show_eof: bool,
+
+    // Keyboard macro recorder & playback guard (v0.8.0)
+    kbd_macro: KbdMacroRecorder,
+    playing_kbd_macro: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -655,6 +669,8 @@ impl LzEditorApp {
             split_active_pane: 0,
             split_secondary_buf: 0,
             show_eof: true,
+            kbd_macro: KbdMacroRecorder::new(),
+            playing_kbd_macro: false,
         };
 
         let mut restored_session = false;
@@ -1013,6 +1029,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_up_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveUp {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         if self.config.word_wrap {
             let cols = self.last_wrap_cols;
@@ -1028,6 +1047,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_down_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveDown {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         if self.config.word_wrap {
             let cols = self.last_wrap_cols;
@@ -1043,6 +1065,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_left_ex(&mut self, extend_selection: bool, collapse_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveLeft {
+            extend: extend_selection,
+        });
         if !extend_selection && collapse_selection {
             if let Some(((s_line, s_col), _)) = self.cur_buf().selection_range() {
                 self.cur_buf_mut().clear_selection();
@@ -1057,6 +1082,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_right_ex(&mut self, extend_selection: bool, collapse_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveRight {
+            extend: extend_selection,
+        });
         if !extend_selection && collapse_selection {
             if let Some((_, (e_line, e_col))) = self.cur_buf().selection_range() {
                 self.cur_buf_mut().clear_selection();
@@ -1071,18 +1099,27 @@ impl LzEditorApp {
     }
 
     fn move_cursor_word_left_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveWordLeft {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         self.cur_buf_mut().move_word_left();
         self.need_scroll_to_cursor = true;
     }
 
     fn move_cursor_word_right_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveWordRight {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         self.cur_buf_mut().move_word_right();
         self.need_scroll_to_cursor = true;
     }
 
     fn move_cursor_line_start_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveLineStart {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         if self.config.word_wrap {
             let cols = self.last_wrap_cols;
@@ -1098,6 +1135,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_line_end_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveLineEnd {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         if self.config.word_wrap {
             let cols = self.last_wrap_cols;
@@ -1113,18 +1153,27 @@ impl LzEditorApp {
     }
 
     fn move_cursor_doc_start_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveDocStart {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         self.cur_buf_mut().move_doc_start();
         self.need_scroll_to_cursor = true;
     }
 
     fn move_cursor_doc_end_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MoveDocEnd {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         self.cur_buf_mut().move_doc_end();
         self.need_scroll_to_cursor = true;
     }
 
     fn move_cursor_page_up_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MovePageUp {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         let lines = self.last_visible_lines;
         if self.config.word_wrap {
@@ -1141,6 +1190,9 @@ impl LzEditorApp {
     }
 
     fn move_cursor_page_down_ex(&mut self, extend_selection: bool) {
+        self.record_kbd_op(KbdMacroOp::MovePageDown {
+            extend: extend_selection,
+        });
         self.prepare_cursor_move(extend_selection);
         let lines = self.last_visible_lines;
         if self.config.word_wrap {
@@ -1155,6 +1207,237 @@ impl LzEditorApp {
     #[allow(dead_code)]
     fn move_cursor_page_down(&mut self) {
         self.move_cursor_page_down_ex(false);
+    }
+
+    // --- Keyboard Macro Recording, Playback, History & VZ.DEF Export (v0.8.0) ---
+
+    fn record_kbd_op(&mut self, op: KbdMacroOp) {
+        if self.kbd_macro.is_recording()
+            && !self.playing_kbd_macro
+            && self.mode == AppMode::Editor
+            && !self.is_markdown_view()
+        {
+            self.kbd_macro.record_op(op);
+        }
+    }
+
+    fn insert_newline_with_auto_indent(&mut self) {
+        let indent: String = if self.macro_state.auto_indent {
+            let buf = self.cur_buf();
+            buf.lines[buf.cursor_line]
+                .chars()
+                .take(buf.cursor_col)
+                .take_while(|&c| c == ' ' || c == '\t')
+                .collect()
+        } else {
+            String::new()
+        };
+        let buf = self.cur_buf_mut();
+        buf.insert_newline();
+        if !indent.is_empty() {
+            buf.insert_text(&indent);
+        }
+        self.need_scroll_to_cursor = true;
+    }
+
+    fn toggle_kbd_macro_recording(&mut self) {
+        if self.kbd_macro.is_recording() {
+            match self.kbd_macro.stop() {
+                StopRecordResult::Saved { seq, op_count } => {
+                    self.status_message = format!(
+                        "キーボードマクロ #{seq} を記録しました ({op_count}操作 / Ctrl+Shift+P で再生)"
+                    );
+                }
+                StopRecordResult::EmptyPreserved => {
+                    self.status_message = if self.kbd_macro.latest().is_some() {
+                        "記録操作が 0 件のため、直前のキーボードマクロを保持しました".to_string()
+                    } else {
+                        "キーボードマクロの記録を終了しました (0操作)".to_string()
+                    };
+                }
+                StopRecordResult::NotRecording => {}
+            }
+        } else {
+            if self.mode != AppMode::Editor {
+                self.enter_editor();
+            }
+            if self.is_markdown_view() {
+                self.status_message =
+                    "Markdown ビューではキーボードマクロを記録できません (Ctrl+P で編集モードへ)"
+                        .to_string();
+                return;
+            }
+            self.prefix = PrefixKey::None;
+            self.kbd_macro.start();
+            self.status_message =
+                "キーボードマクロ記録開始 [REC] (Ctrl+Shift+R で記録終了)".to_string();
+        }
+    }
+
+    fn play_kbd_macro_entry(&mut self, ctx: &egui::Context, idx: usize) {
+        if self.kbd_macro.is_recording() {
+            self.status_message =
+                "記録中はキーボードマクロを再生できません (先に Ctrl+Shift+R で記録終了)"
+                    .to_string();
+            return;
+        }
+        if self.mode != AppMode::Editor {
+            self.enter_editor();
+        }
+        if self.is_markdown_view() {
+            self.status_message =
+                "Markdown ビューではキーボードマクロを再生できません".to_string();
+            return;
+        }
+        let Some(entry) = self.kbd_macro.history().get(idx).cloned() else {
+            self.status_message =
+                "再生できるキーボードマクロがありません (Ctrl+Shift+R で記録開始)".to_string();
+            return;
+        };
+
+        self.playing_kbd_macro = true;
+        let mut skipped_ro = false;
+        for op in &entry.ops {
+            match op {
+                KbdMacroOp::InsertText(text) => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.cur_buf_mut().insert_text(text);
+                        self.need_scroll_to_cursor = true;
+                    }
+                }
+                KbdMacroOp::InsertNewline => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.insert_newline_with_auto_indent();
+                    }
+                }
+                KbdMacroOp::InsertTab => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.cur_buf_mut().insert_text("\t");
+                        self.need_scroll_to_cursor = true;
+                    }
+                }
+                KbdMacroOp::Backspace => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.cur_buf_mut().backspace();
+                        self.need_scroll_to_cursor = true;
+                    }
+                }
+                KbdMacroOp::DeleteChar => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.cur_buf_mut().delete_char_at_cursor();
+                        self.need_scroll_to_cursor = true;
+                    }
+                }
+                KbdMacroOp::DeleteLine => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        self.cur_buf_mut().delete_current_line();
+                        self.need_scroll_to_cursor = true;
+                    }
+                }
+                KbdMacroOp::MoveUp { extend } => self.move_cursor_up_ex(*extend),
+                KbdMacroOp::MoveDown { extend } => self.move_cursor_down_ex(*extend),
+                KbdMacroOp::MoveLeft { extend } => self.move_cursor_left_ex(*extend, true),
+                KbdMacroOp::MoveRight { extend } => self.move_cursor_right_ex(*extend, true),
+                KbdMacroOp::MoveWordLeft { extend } => self.move_cursor_word_left_ex(*extend),
+                KbdMacroOp::MoveWordRight { extend } => self.move_cursor_word_right_ex(*extend),
+                KbdMacroOp::MoveLineStart { extend } => self.move_cursor_line_start_ex(*extend),
+                KbdMacroOp::MoveLineEnd { extend } => self.move_cursor_line_end_ex(*extend),
+                KbdMacroOp::MoveDocStart { extend } => self.move_cursor_doc_start_ex(*extend),
+                KbdMacroOp::MoveDocEnd { extend } => self.move_cursor_doc_end_ex(*extend),
+                KbdMacroOp::MovePageUp { extend } => self.move_cursor_page_up_ex(*extend),
+                KbdMacroOp::MovePageDown { extend } => self.move_cursor_page_down_ex(*extend),
+                KbdMacroOp::MoveRectUp => {
+                    self.cur_buf_mut().move_rect_up();
+                    self.need_scroll_to_cursor = true;
+                }
+                KbdMacroOp::MoveRectDown => {
+                    self.cur_buf_mut().move_rect_down();
+                    self.need_scroll_to_cursor = true;
+                }
+                KbdMacroOp::MoveRectLeft => {
+                    self.cur_buf_mut().move_rect_left();
+                    self.need_scroll_to_cursor = true;
+                }
+                KbdMacroOp::MoveRectRight => {
+                    self.cur_buf_mut().move_rect_right();
+                    self.need_scroll_to_cursor = true;
+                }
+                KbdMacroOp::SelectAll => {
+                    self.cur_buf_mut().select_all();
+                    self.need_scroll_to_cursor = true;
+                }
+                KbdMacroOp::CopySelection => {
+                    let _ = self.copy_selection(ctx);
+                }
+                KbdMacroOp::CutSelection => {
+                    if self.read_only {
+                        skipped_ro = true;
+                    } else {
+                        let _ = self.cut_selection(ctx);
+                    }
+                }
+            }
+        }
+        self.playing_kbd_macro = false;
+        self.need_scroll_to_cursor = true;
+        self.status_message = if skipped_ro {
+            format!(
+                "読み取り専用モードのため編集操作をスキップしました (キーボードマクロ #{})",
+                entry.seq
+            )
+        } else {
+            format!(
+                "キーボードマクロ #{} を再生しました ({}操作)",
+                entry.seq,
+                entry.ops.len()
+            )
+        };
+    }
+
+    fn play_last_kbd_macro(&mut self, ctx: &egui::Context) {
+        self.play_kbd_macro_entry(ctx, 0);
+    }
+
+    fn open_kbd_macro_history_modal(&mut self) {
+        self.prefix = PrefixKey::None;
+        self.open_menu = None;
+        self.show_help = false;
+        self.show_about = false;
+        self.show_settings = false;
+        self.filer_modal = Some(FilerModal::MacroHistory { selected: 0 });
+    }
+
+    fn export_kbd_macro_to_clipboard(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(entry) = self.kbd_macro.history().get(idx) else {
+            self.status_message =
+                "エクスポートできるキーボードマクロがありません (Ctrl+Shift+R で記録開始)"
+                    .to_string();
+            return;
+        };
+        let def_text = entry.to_vz_def(DEFAULT_EXPORT_MACRO_ID);
+        self.internal_clipboard = def_text.clone();
+        ctx.copy_text(def_text);
+        self.status_message = format!(
+            "キーボードマクロ #{} を VZ.DEF 形式でクリップボードへコピーしました ({}操作)",
+            entry.seq,
+            entry.ops.len()
+        );
+    }
+
+    fn export_last_kbd_macro_to_clipboard(&mut self, ctx: &egui::Context) {
+        self.export_kbd_macro_to_clipboard(ctx, 0);
     }
 
     // --- Font Size Scaling ---
@@ -2225,6 +2508,7 @@ impl LzEditorApp {
         let Some(text) = self.cur_buf().selected_text() else {
             return false;
         };
+        self.record_kbd_op(KbdMacroOp::CopySelection);
         let char_count = text.chars().count();
         self.internal_clipboard = text.clone();
         ctx.copy_text(text);
@@ -2241,6 +2525,7 @@ impl LzEditorApp {
         let Some(text) = self.cur_buf().selected_text() else {
             return false;
         };
+        self.record_kbd_op(KbdMacroOp::CutSelection);
         let char_count = text.chars().count();
         self.internal_clipboard = text.clone();
         ctx.copy_text(text);
@@ -2258,6 +2543,7 @@ impl LzEditorApp {
         if self.mode != AppMode::Editor || self.is_markdown_view() {
             return;
         }
+        self.record_kbd_op(KbdMacroOp::SelectAll);
         self.cur_buf_mut().select_all();
         self.need_scroll_to_cursor = true;
         self.status_message = "すべて選択しました".to_string();
@@ -2847,7 +3133,7 @@ impl LzEditorApp {
                     },
                     MenuEntry::Item {
                         label: Cow::Borrowed("すべて選択"),
-                        shortcut: "",
+                        shortcut: "Ctrl+Shift+A",
                         action: MenuAction::SelectAll,
                         enabled: can_edit,
                     },
@@ -2950,6 +3236,38 @@ impl LzEditorApp {
                     shortcut: "Ctrl+B",
                     action: MenuAction::BufferList,
                     enabled: true,
+                },
+                MenuEntry::Separator,
+                MenuEntry::Item {
+                    label: Cow::Borrowed(if self.kbd_macro.is_recording() {
+                        "● キーボードマクロ記録終了 (REC)"
+                    } else {
+                        "キーボードマクロ記録開始"
+                    }),
+                    shortcut: "Ctrl+Shift+R",
+                    action: MenuAction::ToggleMacroRecord,
+                    enabled: true,
+                },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("直前のキーボードマクロを再生"),
+                    shortcut: "Ctrl+Shift+P",
+                    action: MenuAction::PlayLastMacro,
+                    enabled: self.kbd_macro.latest().is_some() && !self.kbd_macro.is_recording(),
+                },
+                MenuEntry::Item {
+                    label: Cow::Owned(format!(
+                        "キーボードマクロ履歴一覧... ({}件)",
+                        self.kbd_macro.history().len()
+                    )),
+                    shortcut: "Ctrl+Shift+M",
+                    action: MenuAction::MacroHistory,
+                    enabled: true,
+                },
+                MenuEntry::Item {
+                    label: Cow::Borrowed("直前マクロを VZ.DEF 形式でコピー"),
+                    shortcut: "Ctrl+Shift+E",
+                    action: MenuAction::ExportLastMacroDef,
+                    enabled: self.kbd_macro.latest().is_some(),
                 },
                 MenuEntry::Separator,
                 MenuEntry::Item {
@@ -3089,6 +3407,18 @@ impl LzEditorApp {
             MenuAction::BufferList => {
                 self.open_buffer_list_modal();
             }
+            MenuAction::ToggleMacroRecord => {
+                self.toggle_kbd_macro_recording();
+            }
+            MenuAction::PlayLastMacro => {
+                self.play_last_kbd_macro(ctx);
+            }
+            MenuAction::MacroHistory => {
+                self.open_kbd_macro_history_modal();
+            }
+            MenuAction::ExportLastMacroDef => {
+                self.export_last_kbd_macro_to_clipboard(ctx);
+            }
             MenuAction::ToggleShowNewline => self.set_show_newline(!self.config.show_newline),
             MenuAction::ToggleShowWhitespace => {
                 self.set_show_whitespace(!self.config.show_whitespace)
@@ -3198,7 +3528,11 @@ impl LzEditorApp {
                 if in_md_view {
                     self.status_message =
                         "ビューモード中は編集できません (^P / Alt+P で編集モードへ)".to_string();
+                } else if self.read_only {
+                    self.status_message =
+                        "読み取り専用モード (View) のため編集できません".to_string();
                 } else {
+                    self.record_kbd_op(KbdMacroOp::DeleteLine);
                     self.cur_buf_mut().delete_current_line();
                     self.need_scroll_to_cursor = true;
                     self.status_message = "現在行を削除しました (^Y)".to_string();
@@ -3526,8 +3860,14 @@ impl LzEditorApp {
                         self.ime_preedit.clear();
                         if !in_md_view && !text.is_empty() {
                             self.prefix = PrefixKey::None;
-                            self.cur_buf_mut().insert_text(&text);
-                            self.need_scroll_to_cursor = true;
+                            if self.read_only {
+                                self.status_message =
+                                    "読み取り専用モード (View) のため編集できません".to_string();
+                            } else {
+                                self.record_kbd_op(KbdMacroOp::InsertText(text.clone()));
+                                self.cur_buf_mut().insert_text(&text);
+                                self.need_scroll_to_cursor = true;
+                            }
                         }
                     }
                     ImeEvent::Disabled => {
@@ -3594,8 +3934,14 @@ impl LzEditorApp {
                     suppress_text_this_frame = true;
                     self.prefix = PrefixKey::None;
                     if !in_md_view && !text.is_empty() {
-                        self.cur_buf_mut().insert_text(&text);
-                        self.need_scroll_to_cursor = true;
+                        if self.read_only {
+                            self.status_message =
+                                "読み取り専用モード (View) のため編集できません".to_string();
+                        } else {
+                            self.record_kbd_op(KbdMacroOp::InsertText(text.clone()));
+                            self.cur_buf_mut().insert_text(&text);
+                            self.need_scroll_to_cursor = true;
+                        }
                     }
                 }
 
@@ -3819,21 +4165,25 @@ impl LzEditorApp {
                     if modifiers.alt && modifiers.shift && !ctrl && !in_md_view {
                         let handled = match key {
                             Key::ArrowUp => {
+                                self.record_kbd_op(KbdMacroOp::MoveRectUp);
                                 self.cur_buf_mut().move_rect_up();
                                 self.need_scroll_to_cursor = true;
                                 true
                             }
                             Key::ArrowDown => {
+                                self.record_kbd_op(KbdMacroOp::MoveRectDown);
                                 self.cur_buf_mut().move_rect_down();
                                 self.need_scroll_to_cursor = true;
                                 true
                             }
                             Key::ArrowLeft => {
+                                self.record_kbd_op(KbdMacroOp::MoveRectLeft);
                                 self.cur_buf_mut().move_rect_left();
                                 self.need_scroll_to_cursor = true;
                                 true
                             }
                             Key::ArrowRight => {
+                                self.record_kbd_op(KbdMacroOp::MoveRectRight);
                                 self.cur_buf_mut().move_rect_right();
                                 self.need_scroll_to_cursor = true;
                                 true
@@ -3849,14 +4199,20 @@ impl LzEditorApp {
                     // 4. VZ Ctrl-based bindings + Ctrl+(Shift)+Arrow word/doc navigation
                     if ctrl && !modifiers.alt {
                         let handled = match key {
-                            // Markdown Edit / View toggle: Ctrl+P
+                            // Keyboard Macro: Ctrl+Shift+P (Play last macro) / Ctrl+P (Markdown toggle)
                             Key::P => {
-                                self.toggle_markdown_view();
+                                if modifiers.shift {
+                                    self.play_last_kbd_macro(ctx);
+                                } else {
+                                    self.toggle_markdown_view();
+                                }
                                 true
                             }
-                            // Diamond cursor: Ctrl+E / S / D / X (scroll in MD View)
+                            // Keyboard Macro: Ctrl+Shift+E (Export last macro as VZ.DEF) / Ctrl+E (Up)
                             Key::E => {
-                                if in_md_view {
+                                if modifiers.shift {
+                                    self.export_last_kbd_macro_to_clipboard(ctx);
+                                } else if in_md_view {
                                     self.scroll_markdown_by(-self.line_height * 2.5);
                                 } else {
                                     self.move_cursor_up();
@@ -3898,9 +4254,11 @@ impl LzEditorApp {
                                 }
                                 true
                             }
-                            // Word left: Ctrl+A (VZ binding preserved; never hijacked for Select All)
+                            // Select All: Ctrl+Shift+A / Word left: Ctrl+A (VZ binding preserved)
                             Key::A => {
-                                if !in_md_view {
+                                if modifiers.shift {
+                                    self.menu_select_all();
+                                } else if !in_md_view {
                                     self.move_cursor_word_left_ex(false);
                                 }
                                 true
@@ -3979,25 +4337,51 @@ impl LzEditorApp {
                             // Delete current line: Ctrl+Y
                             Key::Y => {
                                 if !in_md_view {
-                                    self.cur_buf_mut().delete_current_line();
-                                    self.need_scroll_to_cursor = true;
-                                    self.status_message = "現在行を削除しました (^Y)".to_string();
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません"
+                                                .to_string();
+                                    } else {
+                                        self.record_kbd_op(KbdMacroOp::DeleteLine);
+                                        self.cur_buf_mut().delete_current_line();
+                                        self.need_scroll_to_cursor = true;
+                                        self.status_message =
+                                            "現在行を削除しました (^Y)".to_string();
+                                    }
                                 }
                                 true
                             }
                             // Delete char at cursor: Ctrl+G
                             Key::G => {
                                 if !in_md_view {
-                                    self.cur_buf_mut().delete_char_at_cursor();
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません"
+                                                .to_string();
+                                    } else {
+                                        self.record_kbd_op(KbdMacroOp::DeleteChar);
+                                        self.cur_buf_mut().delete_char_at_cursor();
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 true
                             }
-                            // Enter: Ctrl+M
+                            // Keyboard Macro History modal: Ctrl+Shift+M / Enter: Ctrl+M
                             Key::M => {
+                                if modifiers.shift {
+                                    self.open_kbd_macro_history_modal();
+                                    return;
+                                }
                                 if !in_md_view {
-                                    self.cur_buf_mut().insert_newline();
-                                    self.need_scroll_to_cursor = true;
+                                    if self.read_only {
+                                        self.status_message =
+                                            "読み取り専用モード (View) のため編集できません"
+                                                .to_string();
+                                    } else {
+                                        self.record_kbd_op(KbdMacroOp::InsertNewline);
+                                        self.cur_buf_mut().insert_newline();
+                                        self.need_scroll_to_cursor = true;
+                                    }
                                 }
                                 true
                             }
@@ -4016,9 +4400,11 @@ impl LzEditorApp {
                                         .to_string();
                                 true
                             }
-                            // Page up: Ctrl+R
+                            // Keyboard Macro Record toggle: Ctrl+Shift+R / Page up: Ctrl+R
                             Key::R => {
-                                if in_md_view {
+                                if modifiers.shift {
+                                    self.toggle_kbd_macro_recording();
+                                } else if in_md_view {
                                     let step = (self.cur_slot().md_viewport_h * 0.85)
                                         .max(self.line_height * 4.0);
                                     self.scroll_markdown_by(-step);
@@ -4095,22 +4481,8 @@ impl LzEditorApp {
                                         self.status_message =
                                             "読み取り専用モード (View) のため編集できません".to_string();
                                     } else {
-                                        let indent: String = if self.macro_state.auto_indent {
-                                            let buf = self.cur_buf();
-                                            buf.lines[buf.cursor_line]
-                                                .chars()
-                                                .take(buf.cursor_col)
-                                                .take_while(|&c| c == ' ' || c == '\t')
-                                                .collect()
-                                        } else {
-                                            String::new()
-                                        };
-                                        let buf = self.cur_buf_mut();
-                                        buf.insert_newline();
-                                        if !indent.is_empty() {
-                                            buf.insert_text(&indent);
-                                        }
-                                        self.need_scroll_to_cursor = true;
+                                        self.record_kbd_op(KbdMacroOp::InsertNewline);
+                                        self.insert_newline_with_auto_indent();
                                     }
                                 }
                                 Key::Backspace => {
@@ -4118,6 +4490,7 @@ impl LzEditorApp {
                                         self.status_message =
                                             "読み取り専用モード (View) のため編集できません".to_string();
                                     } else {
+                                        self.record_kbd_op(KbdMacroOp::Backspace);
                                         self.cur_buf_mut().backspace();
                                         self.need_scroll_to_cursor = true;
                                     }
@@ -4127,6 +4500,7 @@ impl LzEditorApp {
                                         self.status_message =
                                             "読み取り専用モード (View) のため編集できません".to_string();
                                     } else {
+                                        self.record_kbd_op(KbdMacroOp::DeleteChar);
                                         self.cur_buf_mut().delete_char_at_cursor();
                                         self.need_scroll_to_cursor = true;
                                     }
@@ -4136,6 +4510,7 @@ impl LzEditorApp {
                                         self.status_message =
                                             "読み取り専用モード (View) のため編集できません".to_string();
                                     } else {
+                                        self.record_kbd_op(KbdMacroOp::InsertTab);
                                         self.cur_buf_mut().insert_text("\t");
                                         self.need_scroll_to_cursor = true;
                                     }
@@ -4163,6 +4538,7 @@ impl LzEditorApp {
                             self.status_message =
                                 "読み取り専用モード (View) のため編集できません".to_string();
                         } else {
+                            self.record_kbd_op(KbdMacroOp::InsertText(filtered.clone()));
                             self.cur_buf_mut().insert_text(&filtered);
                             self.need_scroll_to_cursor = true;
                         }
@@ -4676,6 +5052,7 @@ impl LzEditorApp {
         }
         let mut switch_next_clicked = false;
         let mut toggle_md_clicked = false;
+        let mut stop_rec_clicked = false;
         let mut font_cmd: Option<i8> = None;
 
         egui::TopBottomPanel::top("status_bar")
@@ -4779,6 +5156,35 @@ impl LzEditorApp {
                                 );
                             if md_resp.clicked() {
                                 toggle_md_clicked = true;
+                            }
+                        }
+
+                        // Keyboard Macro recording indicator [REC]
+                        if self.kbd_macro.is_recording() {
+                            ui.add_space(6.0);
+                            let ops_n = self.kbd_macro.current_op_count();
+                            let rec_label = if ops_n > 0 {
+                                format!("● REC ({ops_n})")
+                            } else {
+                                "● REC".to_string()
+                            };
+                            let rec_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(rec_label)
+                                            .font(FontId::monospace(12.5))
+                                            .strong()
+                                            .color(TEXT_WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(198, 36, 44))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 128, 128)))
+                                    .corner_radius(CornerRadius::same(2)),
+                                )
+                                .on_hover_text(
+                                    "キーボードマクロ記録中 — Ctrl+Shift+R またはクリックで記録終了",
+                                );
+                            if rec_resp.clicked() {
+                                stop_rec_clicked = true;
                             }
                         }
 
@@ -5056,6 +5462,9 @@ impl LzEditorApp {
         }
         if toggle_md_clicked {
             self.toggle_markdown_view();
+        }
+        if stop_rec_clicked {
+            self.toggle_kbd_macro_recording();
         }
         if let Some(cmd) = font_cmd {
             match cmd {
@@ -7802,6 +8211,7 @@ impl LzEditorApp {
                         ("Alt + 左ドラッグ (Ctrl+Alt + ドラッグ)", "矩形選択（ボックス選択・表示カラム基準）"),
                         ("Alt + Shift + ↑/↓/←/→", "キーボードによる矩形選択（ボックス選択）"),
                         ("Ctrl+Shift+← / →", "単語単位の範囲選択"),
+                        ("Ctrl+Shift+A", "すべて選択（現在のバッファ全体を選択 / Ctrl+A は単語左移動を維持）"),
                         ("Ctrl+C / Ctrl+X / Ctrl+V", "選択範囲のコピー / 切り取り / 貼り付け (通常・矩形対応)"),
                         ("Ctrl+A / Ctrl+← / Ctrl+→ / F7 / F8", "単語単位の左・右移動"),
                         ("Ctrl+Q → S / D (F4 / F5 / Home / End)", "行頭・行末移動"),
@@ -7817,6 +8227,10 @@ impl LzEditorApp {
                         ("Ctrl+W / Ctrl+Shift+W", "複数バッファ（裏画面）順次切替"),
                         ("Ctrl+Tab", "直前に編集していたバッファと現在のバッファを往復切替"),
                         ("Ctrl+B", "バッファ一覧モーダルを表示 (↑/↓+Enter または 1-9 で切替)"),
+                        ("Ctrl+Shift+R", "キーボードマクロの記録開始 / 終了 (記録中はステータスバーに REC 表示)"),
+                        ("Ctrl+Shift+P", "直前に記録したキーボードマクロを再生"),
+                        ("Ctrl+Shift+M", "キーボードマクロ履歴一覧モーダルを表示 (↑/↓+Enter/1-9 で再生 / E で VZ.DEF コピー)"),
+                        ("Ctrl+Shift+E", "直前のキーボードマクロを VZ.DEF 形式でクリップボードへコピー"),
                         ("Ctrl+P / Ctrl+K → V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
                         ("Ctrl+K → D / F10", "上書き保存 / 保存ダイアログ"),
@@ -9701,6 +10115,271 @@ impl LzEditorApp {
                     }
                 }
             }
+
+            FilerModal::MacroHistory { selected } => {
+                ctx.output_mut(|o| {
+                    o.ime = None;
+                });
+                let screen_rect = ctx.screen_rect();
+                egui::Area::new(egui::Id::new("lz_macro_history_backdrop"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen_rect.min)
+                    .show(ctx, |ui| {
+                        let (_rect, _resp) =
+                            ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                        ui.painter().rect_filled(
+                            screen_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(4, 12, 30, 140),
+                        );
+                    });
+
+                let count = self.kbd_macro.history().len();
+                if count > 0 && *selected >= count {
+                    *selected = count - 1;
+                }
+
+                let mut play_idx: Option<usize> = None;
+                let mut export_idx: Option<usize> = None;
+                let mut do_cancel = false;
+
+                let (key_up, key_down, key_home, key_end, key_enter, key_export, key_esc, digit_jump) =
+                    ctx.input(|i| {
+                        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                        let plain = !ctrl && !i.modifiers.alt;
+                        let up = i.key_pressed(Key::ArrowUp)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::E));
+                        let down = i.key_pressed(Key::ArrowDown)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::X));
+                        let home = i.key_pressed(Key::Home);
+                        let end = i.key_pressed(Key::End);
+                        let enter = i.key_pressed(Key::Enter)
+                            || (ctrl && !i.modifiers.alt && i.key_pressed(Key::M));
+                        let export = plain && (i.key_pressed(Key::E) || i.key_pressed(Key::C));
+                        let esc = i.key_pressed(Key::Escape);
+                        let mut digit = None;
+                        if plain {
+                            let digit_keys = [
+                                (Key::Num1, 0usize),
+                                (Key::Num2, 1),
+                                (Key::Num3, 2),
+                                (Key::Num4, 3),
+                                (Key::Num5, 4),
+                                (Key::Num6, 5),
+                                (Key::Num7, 6),
+                                (Key::Num8, 7),
+                                (Key::Num9, 8),
+                            ];
+                            for (dk, idx) in digit_keys {
+                                if i.key_pressed(dk) {
+                                    digit = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        (up, down, home, end, enter, export, esc, digit)
+                    });
+
+                if count > 0 {
+                    if key_up {
+                        *selected = if *selected == 0 {
+                            count - 1
+                        } else {
+                            *selected - 1
+                        };
+                    } else if key_down {
+                        *selected = (*selected + 1) % count;
+                    } else if key_home {
+                        *selected = 0;
+                    } else if key_end {
+                        *selected = count - 1;
+                    }
+
+                    if let Some(d_idx) = digit_jump {
+                        if d_idx < count {
+                            play_idx = Some(d_idx);
+                        }
+                    } else if key_enter {
+                        play_idx = Some(*selected);
+                    } else if key_export {
+                        export_idx = Some(*selected);
+                    }
+                }
+                if key_esc {
+                    do_cancel = true;
+                }
+
+                egui::Window::new("キーボードマクロ履歴 (Ctrl+Shift+M)")
+                    .collapsible(false)
+                    .resizable(false)
+                    .order(egui::Order::Foreground)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .frame(
+                        egui::Frame::window(&ctx.style())
+                            .fill(STATUS_BG)
+                            .stroke(Stroke::new(1.5_f32, TEXT_CYAN))
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.set_min_width(600.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "記録済みマクロ: {count}件  (↑/↓:選択  Enter/1-9:再生  E:VZ.DEFコピー  ESC:閉じる)"
+                            ))
+                            .font(FontId::monospace(12.0))
+                            .color(TEXT_DIM_CYAN),
+                        );
+                        ui.add_space(8.0);
+
+                        if count == 0 {
+                            ui.label(
+                                egui::RichText::new(
+                                    "記録されたキーボードマクロはありません。\nCtrl+Shift+R で記録開始 → 基本編集操作 → Ctrl+Shift+R で記録終了してください。",
+                                )
+                                .font(FontId::monospace(13.0))
+                                .color(TEXT_AMBER),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("lz_macro_history_scroll")
+                                .max_height(240.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, entry) in self.kbd_macro.history().iter().enumerate() {
+                                        let is_sel = idx == *selected;
+                                        let marker = if idx == 0 { "★" } else { " " };
+                                        let row_text = format!(
+                                            "{} {:>2}: #{:<3} [{}] ({:>2}操作)  {}",
+                                            marker,
+                                            idx + 1,
+                                            entry.seq,
+                                            entry.recorded_at,
+                                            entry.ops.len(),
+                                            entry.summary(38),
+                                        );
+                                        let mut rt = egui::RichText::new(row_text)
+                                            .font(FontId::monospace(12.5))
+                                            .color(if is_sel {
+                                                TEXT_WHITE
+                                            } else if idx == 0 {
+                                                TEXT_CYAN
+                                            } else {
+                                                TEXT_DIM_CYAN
+                                            });
+                                        if is_sel {
+                                            rt = rt.strong();
+                                        }
+                                        let resp = ui.add_sized(
+                                            [ui.available_width(), 24.0],
+                                            egui::Button::new(rt)
+                                                .fill(if is_sel {
+                                                    BG_TAB_ACTIVE
+                                                } else {
+                                                    BG_NAVY
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if is_sel { TEXT_CYAN } else { GUTTER_SEP },
+                                                ))
+                                                .corner_radius(CornerRadius::same(2)),
+                                        );
+                                        if resp.hovered() {
+                                            *selected = idx;
+                                        }
+                                        if resp.clicked() {
+                                            play_idx = Some(idx);
+                                        }
+                                    }
+                                });
+
+                            if let Some(sel_entry) = self.kbd_macro.history().get(*selected) {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("VZ.DEF エクスポートプレビュー:")
+                                        .font(FontId::monospace(11.5))
+                                        .color(TEXT_DIM_CYAN),
+                                );
+                                egui::Frame::NONE
+                                    .fill(BG_NAVY)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_BLUE))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(572.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                sel_entry.to_vz_def(DEFAULT_EXPORT_MACRO_ID),
+                                            )
+                                            .font(FontId::monospace(11.5))
+                                            .color(TEXT_AMBER),
+                                        );
+                                    });
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if count > 0 {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("再生 (Enter)")
+                                                .font(FontId::monospace(12.5))
+                                                .strong()
+                                                .color(TEXT_CYAN),
+                                        )
+                                        .fill(BG_TAB_ACTIVE)
+                                        .stroke(Stroke::new(1.0_f32, TEXT_CYAN))
+                                        .corner_radius(CornerRadius::same(2)),
+                                    )
+                                    .clicked()
+                                {
+                                    play_idx = Some(*selected);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("VZ.DEF 形式でコピー (E)")
+                                                .font(FontId::monospace(12.5))
+                                                .strong()
+                                                .color(TEXT_AMBER),
+                                        )
+                                        .fill(BG_TAB_INACTIVE)
+                                        .stroke(Stroke::new(1.0_f32, TEXT_AMBER))
+                                        .corner_radius(CornerRadius::same(2)),
+                                    )
+                                    .clicked()
+                                {
+                                    export_idx = Some(*selected);
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("閉じる (ESC)")
+                                            .font(FontId::monospace(12.5))
+                                            .color(TEXT_WHITE),
+                                    )
+                                    .fill(BG_TAB_INACTIVE)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_BLUE))
+                                    .corner_radius(CornerRadius::same(2)),
+                                )
+                                .clicked()
+                            {
+                                do_cancel = true;
+                            }
+                        });
+                    });
+
+                if let Some(target_idx) = play_idx {
+                    keep_modal = false;
+                    self.play_kbd_macro_entry(ctx, target_idx);
+                } else if let Some(target_idx) = export_idx {
+                    keep_modal = false;
+                    self.export_kbd_macro_to_clipboard(ctx, target_idx);
+                } else if do_cancel {
+                    keep_modal = false;
+                }
+            }
         }
 
         if keep_modal {
@@ -11280,6 +11959,8 @@ mod tests {
             split_active_pane: 0,
             split_secondary_buf: 0,
             show_eof: true,
+            kbd_macro: KbdMacroRecorder::new(),
+            playing_kbd_macro: false,
         }
     }
 
@@ -14870,6 +15551,479 @@ Ta8 Dl- Dc+ Dt- De+ Ei+ RO-
         assert_eq!(app.cur_buf().lines[2], "BAR line 2");
         assert_eq!(app.cur_buf().lines[3], "foo line 3");
         assert!(app.status_message.contains("選択範囲内を全置換完了: 3件"));
+    }
+
+    #[test]
+    fn test_v080_kbd_macro_record_playback_ime_and_selection() {
+        let mut app = make_test_app();
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.insert_text("alpha\nbeta\ngamma");
+        app.buffers[0].buffer.set_cursor(0, 2);
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shift_only = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Start recording with Ctrl+Shift+R
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+                app.render_status_bar(ctx);
+            },
+        );
+        assert!(app.kbd_macro.is_recording());
+
+        // Record: Home -> Text("> ") -> IME Commit("日本語") -> Shift+Right x2 -> Delete -> Down
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    Event::Key {
+                        key: Key::Home,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::Text("> ".to_string()),
+                    Event::Ime(ImeEvent::Commit("日本語".to_string())),
+                    Event::Key {
+                        key: Key::ArrowRight,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: shift_only,
+                    },
+                    Event::Key {
+                        key: Key::ArrowRight,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: shift_only,
+                    },
+                    Event::Key {
+                        key: Key::Delete,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::ArrowDown,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+                app.render_status_bar(ctx);
+            },
+        );
+        assert_eq!(app.cur_buf().lines[0], "> 日本語pha");
+        assert_eq!(app.cur_buf().cursor_line, 1);
+
+        // Stop recording with Ctrl+Shift+R
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert!(!app.kbd_macro.is_recording());
+        assert_eq!(app.kbd_macro.history().len(), 1);
+        assert_eq!(app.kbd_macro.latest().unwrap().seq, 1);
+
+        // Play back on line 1 ("beta") with Ctrl+Shift+P
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::P,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert_eq!(app.cur_buf().lines[1], "> 日本語ta");
+        assert_eq!(app.cur_buf().cursor_line, 2);
+    }
+
+    #[test]
+    fn test_v080_kbd_macro_safety_guards_and_empty_record_protection() {
+        let mut app = make_test_app();
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.insert_text("buf0");
+        let mut b1 = TextBuffer::new();
+        b1.insert_text("buf1");
+        app.buffers.push(BufferSlot::new(b1));
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // Start recording
+        app.toggle_kbd_macro_recording();
+        assert!(app.kbd_macro.is_recording());
+
+        // Perform excluded operations during recording:
+        // 1) Buffer switch (Ctrl+W), 2) Macro playback attempt (Ctrl+Shift+P), 3) Open BufferList modal (Ctrl+B)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    Event::Key {
+                        key: Key::W,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl_only,
+                    },
+                    Event::Key {
+                        key: Key::P,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl_shift,
+                    },
+                    Event::Key {
+                        key: Key::B,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl_only,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        // Buffer switched and modal opened, yet 0 macro ops were recorded!
+        assert_eq!(app.active_buf, 1);
+        assert!(matches!(app.filer_modal, Some(FilerModal::BufferList { .. })));
+        assert_eq!(app.kbd_macro.current_op_count(), 0);
+
+        // Close modal with ESC (also excluded from recording)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_filer_modal(ctx);
+            },
+        );
+        assert!(app.filer_modal.is_none());
+        assert_eq!(app.kbd_macro.current_op_count(), 0);
+
+        // Now record one valid edit ("!") and stop
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Text("!".to_string())],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        app.toggle_kbd_macro_recording();
+        assert!(!app.kbd_macro.is_recording());
+        assert_eq!(app.kbd_macro.history().len(), 1);
+        assert_eq!(
+            app.kbd_macro.latest().unwrap().ops,
+            vec![KbdMacroOp::InsertText("!".to_string())]
+        );
+
+        // Start & immediately stop with 0 ops -> MUST preserve macro #1
+        app.toggle_kbd_macro_recording();
+        assert!(app.kbd_macro.is_recording());
+        app.toggle_kbd_macro_recording();
+        assert!(!app.kbd_macro.is_recording());
+        assert_eq!(app.kbd_macro.history().len(), 1);
+        assert_eq!(app.kbd_macro.latest().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn test_v080_kbd_macro_history_modal_and_vz_def_export_to_clipboard() {
+        let mut app = make_test_app();
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.insert_text("line");
+        app.buffers[0].buffer.set_cursor(0, 4);
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // Record macro #1: insert "_ONE"
+        app.toggle_kbd_macro_recording();
+        app.record_kbd_op(KbdMacroOp::InsertText("_ONE".to_string()));
+        app.toggle_kbd_macro_recording();
+
+        // Record macro #2: insert "_TWO"
+        app.toggle_kbd_macro_recording();
+        app.record_kbd_op(KbdMacroOp::InsertText("_TWO".to_string()));
+        app.toggle_kbd_macro_recording();
+        assert_eq!(app.kbd_macro.history().len(), 2);
+        assert_eq!(app.kbd_macro.history()[0].seq, 2);
+        assert_eq!(app.kbd_macro.history()[1].seq, 1);
+
+        // Open MacroHistory modal via Ctrl+Shift+M
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::MacroHistory { selected: 0 })
+        ));
+
+        // Navigate down to macro #1 (index 1) and press Enter to play it
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_filer_modal(ctx);
+            },
+        );
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::MacroHistory { selected: 1 })
+        ));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_filer_modal(ctx);
+            },
+        );
+        assert!(app.filer_modal.is_none());
+        assert_eq!(app.cur_buf().lines[0], "line_ONE");
+
+        // Export latest macro (#2) directly via Ctrl+Shift+E and verify VZ.DEF parses cleanly
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::E,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert!(app.internal_clipboard.contains("* M"));
+        assert!(app.internal_clipboard.contains("\"_TWO\""));
+        let parsed = crate::macro_engine::parser::parse_def_str(&app.internal_clipboard)
+            .expect("clipboard VZ.DEF export must parse cleanly");
+        assert_eq!(parsed.macros.len(), 1);
+    }
+
+    #[test]
+    fn test_v080_select_all_shortcut_preserves_ctrl_a_and_records_in_macro() {
+        let mut app = make_test_app();
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.insert_text("hello world\nsecond line");
+        app.buffers[0].buffer.set_cursor(0, 11);
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Edit menu explicitly shows "Ctrl+Shift+A" for Select All
+        let edit_entries = app.build_menu_entries(TopMenu::Edit);
+        assert!(edit_entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Item {
+                action: MenuAction::SelectAll,
+                shortcut: "Ctrl+Shift+A",
+                ..
+            }
+        )));
+
+        // 2. Ctrl+A preserves VZ word-left movement without selecting all
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_only,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert!(!app.cur_buf().has_selection());
+        assert_eq!(app.cur_buf().cursor_line, 0);
+        assert_eq!(app.cur_buf().cursor_col, 6);
+
+        // 3. Record Ctrl+Shift+A (Select All) + Delete + Text("REPLACED") in a keyboard macro
+        app.toggle_kbd_macro_recording();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl_shift,
+                    },
+                    Event::Key {
+                        key: Key::Delete,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Text("REPLACED".to_string())],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        app.toggle_kbd_macro_recording();
+
+        assert_eq!(app.cur_buf().lines, vec!["REPLACED"]);
+        let entry = app.kbd_macro.latest().expect("macro recorded");
+        assert_eq!(
+            entry.ops,
+            vec![
+                KbdMacroOp::SelectAll,
+                KbdMacroOp::DeleteChar,
+                KbdMacroOp::InsertText("REPLACED".to_string()),
+            ]
+        );
+        let def_text = entry.to_vz_def(90);
+        assert!(def_text.contains("#^ #b #_"));
+        assert!(crate::macro_engine::parser::parse_def_str(&def_text).is_ok());
+
+        // 4. Replay recorded macro on a different buffer content
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.insert_text("aaa\nbbb\nccc");
+        app.buffers[0].buffer.set_cursor(1, 1);
+        app.play_last_kbd_macro(&ctx);
+        assert_eq!(app.cur_buf().lines, vec!["REPLACED"]);
     }
 }
 

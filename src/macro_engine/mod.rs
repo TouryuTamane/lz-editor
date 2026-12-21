@@ -10,6 +10,7 @@
 
 pub mod ast;
 pub mod bridge;
+pub mod kbd_macro;
 pub mod parser;
 pub mod token;
 pub mod vm;
@@ -17,6 +18,10 @@ pub mod vm;
 pub use ast::{
     AssignOp, AssignTarget, BinaryOp, CommandCode, DefFile, Expr, MacroDef, MacroKind,
     PopupItemAction, PopupMenu, PopupMenuItem, Stmt, UnaryOp,
+};
+pub use kbd_macro::{
+    KbdMacroEntry, KbdMacroOp, KbdMacroRecorder, StopRecordResult, DEFAULT_EXPORT_MACRO_ID,
+    MAX_KBD_MACRO_HISTORY,
 };
 pub use parser::{
     decode_def_bytes, parse_def_bytes, parse_def_file, parse_def_str, parse_macro_section,
