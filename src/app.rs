@@ -3047,8 +3047,8 @@ impl LzEditorApp {
                     enabled: true,
                 },
                 MenuEntry::Item {
-                    label: Cow::Borrowed("現在のバッファを閉じる"),
-                    shortcut: "^Q C / ^K^Q",
+                    label: Cow::Borrowed("ファイルを閉じる"),
+                    shortcut: "Ctrl+F4 / ^Q C",
                     action: MenuAction::CloseBuffer,
                     enabled: true,
                 },
@@ -4096,6 +4096,12 @@ impl LzEditorApp {
                             suppress_text_this_frame = true;
                             continue;
                         }
+                        // 1-stroke Close File / Close Buffer (v0.8.1): Ctrl+F4
+                        // Excluded from keyboard macro recording (never calls record_kbd_op).
+                        if ctrl && !modifiers.alt && !modifiers.shift && key == Key::F4 {
+                            self.close_current_buffer();
+                            return;
+                        }
                         let fkey_action = match key {
                             Key::F1 => Some(EditorAction::ToggleHelp),
                             Key::F2 => Some(EditorAction::NewBuffer),
@@ -4602,6 +4608,12 @@ impl LzEditorApp {
                             }
                         }
                         continue;
+                    }
+
+                    // 1-stroke Close File / Close Buffer (v0.8.1): Ctrl+F4
+                    if ctrl && !modifiers.alt && !modifiers.shift && key == Key::F4 {
+                        self.close_current_buffer();
+                        return;
                     }
 
                     // Function keys F1..F10
@@ -5585,7 +5597,7 @@ impl LzEditorApp {
                                                             .min_size(Vec2::new(16.0, 16.0)),
                                                         )
                                                         .on_hover_text(
-                                                            "このタブを閉じる (^Q^C / ^K^Q)",
+                                                            "ファイルを閉じる (Ctrl+F4 / ^Q C)",
                                                         );
                                                     if close_resp.clicked() {
                                                         close_idx = Some(idx);
@@ -8235,7 +8247,7 @@ impl LzEditorApp {
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
                         ("Ctrl+K → D / F10", "上書き保存 / 保存ダイアログ"),
                         ("Ctrl+Q → P", "印刷モード選択 (ソースコード印刷 / Markdown 整形印刷)"),
-                        ("Ctrl+Q → C / Ctrl+K → Q", "現在のバッファを1枚閉じる (未保存時は確認)"),
+                        ("Ctrl+F4 / Ctrl+Q → C / Ctrl+K → Q", "ファイルを閉じる（現在のバッファを1枚閉じる / 未保存時は確認）"),
                         ("Ctrl+Q → Q", "アプリ終了 (常駐モードON時はウィンドウ非表示で待機)"),
                         ("Ctrl+Q → X", "アプリ完全終了 (常駐モード時も未保存確認のうえ終了)"),
                         ("ESC / F9", "2画面ファイラーへ切替 (検索バー表示中は閉じる)"),
@@ -8254,7 +8266,7 @@ impl LzEditorApp {
                         ("F8", "ソート順切替（名前/更新/サイズ/拡張子）"),
                         ("ESC / F9", "エディタ画面へ戻る"),
                         ("Ctrl+Q → P", "印刷モード選択 (ソースコード / Markdown 整形印刷)"),
-                        ("Ctrl+Q → C", "現在のバッファを1枚閉じる (未保存時は確認)"),
+                        ("Ctrl+F4 / Ctrl+Q → C", "ファイルを閉じる（現在のバッファを1枚閉じる / 未保存時は確認）"),
                         ("Ctrl+Q → Q", "アプリ終了 (常駐モードON時はウィンドウ非表示待機)"),
                         ("Ctrl+Q → X / F10", "アプリケーション完全終了"),
                     ],
@@ -16024,6 +16036,268 @@ Ta8 Dl- Dc+ Dt- De+ Ei+ RO-
         app.buffers[0].buffer.set_cursor(1, 1);
         app.play_last_kbd_macro(&ctx);
         assert_eq!(app.cur_buf().lines, vec!["REPLACED"]);
+    }
+
+    #[test]
+    fn test_v081_close_file_menu_entry_and_action() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+
+        // 1. File menu has "ファイルを閉じる" with Ctrl+F4 shortcut positioned after SaveAs and before Quit
+        let file_entries = app.build_menu_entries(TopMenu::File);
+        let save_as_idx = file_entries
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Item { action: MenuAction::SaveAs, .. }))
+            .expect("SaveAs entry must exist");
+        let close_idx = file_entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    MenuEntry::Item {
+                        label,
+                        shortcut,
+                        action: MenuAction::CloseBuffer,
+                        enabled: true,
+                    } if label == "ファイルを閉じる" && shortcut.contains("Ctrl+F4")
+                )
+            })
+            .expect("ファイルを閉じる entry with Ctrl+F4 shortcut must exist");
+        let quit_idx = file_entries
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Item { action: MenuAction::Quit, .. }))
+            .expect("Quit entry must exist");
+        assert!(save_as_idx < close_idx && close_idx < quit_idx);
+
+        // 2. Executing MenuAction::CloseBuffer on clean buffer closes it and switches to remaining
+        let mut b2 = TextBuffer::new();
+        b2.file_path = Some(PathBuf::from("/tmp/second.txt"));
+        b2.insert_text("second");
+        b2.dirty = false;
+        app.buffers.push(BufferSlot::new(b2));
+        app.active_buf = 1;
+
+        app.execute_menu_action(&ctx, MenuAction::CloseBuffer);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.active_buf, 0);
+        assert!(app.filer_modal.is_none());
+
+        // 3. Executing MenuAction::CloseBuffer on dirty buffer opens ConfirmCloseBuffer modal
+        app.cur_buf_mut().insert_text("unsaved");
+        assert!(app.cur_buf().dirty);
+        app.execute_menu_action(&ctx, MenuAction::CloseBuffer);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::ConfirmCloseBuffer { buf_idx: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn test_v081_ctrl_f4_close_file_shortcut_and_existing_bindings() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let send_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: screen,
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.handle_events(ctx);
+                },
+            );
+        };
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.file_path = Some(PathBuf::from("/tmp/one.txt"));
+        app.buffers[0].buffer.insert_text("hello world");
+        app.buffers[0].buffer.dirty = false;
+
+        let mut b2 = TextBuffer::new();
+        b2.file_path = Some(PathBuf::from("/tmp/two.txt"));
+        b2.insert_text("second file");
+        b2.dirty = false;
+        app.buffers.push(BufferSlot::new(b2));
+
+        // 1. Plain F4 still moves cursor to line start without closing buffer
+        app.active_buf = 0;
+        app.cur_buf_mut().set_cursor(0, 5);
+        send_key(&mut app, Key::F4, egui::Modifiers::NONE);
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.cur_buf().cursor_col, 0);
+
+        // 2. Ctrl+W / Ctrl+Shift+W still switch buffers without closing
+        send_key(&mut app, Key::W, ctrl_only);
+        assert_eq!(app.active_buf, 1);
+        assert_eq!(app.buffers.len(), 2);
+        send_key(&mut app, Key::W, ctrl_shift);
+        assert_eq!(app.active_buf, 0);
+        assert_eq!(app.buffers.len(), 2);
+
+        // 3. Ctrl+F4 closes clean active buffer in 1 stroke
+        app.active_buf = 1;
+        send_key(&mut app, Key::F4, ctrl_only);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.active_buf, 0);
+        assert!(app.filer_modal.is_none());
+
+        // 4. Ctrl+F4 on dirty buffer opens unsaved confirmation modal
+        app.cur_buf_mut().insert_text("!");
+        assert!(app.cur_buf().dirty);
+        send_key(&mut app, Key::F4, ctrl_only);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::ConfirmCloseBuffer { buf_idx: 0, .. })
+        ));
+        assert_eq!(app.buffers.len(), 1);
+
+        // 5. Ctrl+F4 also works in Filer mode
+        app.filer_modal = None;
+        app.enter_filer();
+        assert_eq!(app.mode, AppMode::Filer);
+        send_key(&mut app, Key::F4, ctrl_only);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::ConfirmCloseBuffer { buf_idx: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn test_v081_close_last_buffer_resets_to_untitled_without_quitting() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.file_path = Some(PathBuf::from("/tmp/only_file.txt"));
+        app.buffers[0].buffer.insert_text("content");
+        app.buffers[0].buffer.dirty = false;
+        assert_eq!(app.buffers.len(), 1);
+
+        // Closing the last clean buffer via Ctrl+F4 does NOT quit, resets to empty [無題]
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::F4,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_only,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert!(!app.allow_close && !app.force_quit);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.active_buf, 0);
+        assert!(app.cur_buf().file_path.is_none());
+        assert!(!app.cur_buf().dirty);
+        assert_eq!(app.cur_buf().lines, vec![""]);
+        assert_eq!(app.cur_buf().display_name(), "[無題]");
+
+        // Dirty last buffer: Ctrl+F4 prompts confirmation first, then force_close_buffer resets to [無題]
+        app.cur_buf_mut().insert_text("dirty text");
+        assert!(app.cur_buf().dirty);
+        app.execute_menu_action(&ctx, MenuAction::CloseBuffer);
+        assert!(matches!(
+            app.filer_modal,
+            Some(FilerModal::ConfirmCloseBuffer { buf_idx: 0, .. })
+        ));
+        assert!(!app.allow_close && !app.force_quit);
+
+        // Simulate user choosing "保存しない"
+        app.filer_modal = None;
+        app.force_close_buffer(0);
+        assert!(!app.allow_close && !app.force_quit);
+        assert_eq!(app.buffers.len(), 1);
+        assert!(app.cur_buf().file_path.is_none());
+        assert!(!app.cur_buf().dirty);
+        assert_eq!(app.cur_buf().lines, vec![""]);
+    }
+
+    #[test]
+    fn test_v081_close_file_excluded_from_kbd_macro_recording() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        let mut app = make_test_app();
+        app.buffers[0].buffer.insert_text("buf0");
+        app.buffers[0].buffer.dirty = false;
+        let mut b2 = TextBuffer::new();
+        b2.insert_text("buf1");
+        b2.dirty = false;
+        app.buffers.push(BufferSlot::new(b2));
+        app.active_buf = 1;
+
+        // Seed a previous macro so we can verify empty-recording protection too
+        app.toggle_kbd_macro_recording();
+        app.record_kbd_op(KbdMacroOp::InsertText("KEEP".to_string()));
+        app.toggle_kbd_macro_recording();
+        assert_eq!(app.kbd_macro.history().len(), 1);
+
+        // Start a fresh recording and execute both Ctrl+F4 and MenuAction::CloseBuffer
+        app.toggle_kbd_macro_recording();
+        assert!(app.kbd_macro.is_recording());
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![Event::Key {
+                    key: Key::F4,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_only,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_events(ctx);
+            },
+        );
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.kbd_macro.current_op_count(), 0);
+
+        app.execute_menu_action(&ctx, MenuAction::CloseBuffer);
+        assert_eq!(app.buffers.len(), 1);
+        assert_eq!(app.cur_buf().lines, vec![""]);
+        assert_eq!(app.kbd_macro.current_op_count(), 0);
+
+        // Stopping recording with 0 ops preserves the previous macro
+        app.toggle_kbd_macro_recording();
+        assert!(!app.kbd_macro.is_recording());
+        assert_eq!(app.kbd_macro.history().len(), 1);
+        assert_eq!(
+            app.kbd_macro.latest().unwrap().ops,
+            vec![KbdMacroOp::InsertText("KEEP".to_string())]
+        );
     }
 }
 

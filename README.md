@@ -84,6 +84,8 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
   - **One-Shot Replay & 10-Entry Macro History (`Ctrl+Shift+P` / `Ctrl+Shift+M`)**: Press `Ctrl+Shift+P` to replay the latest macro immediately, or open the **Macro History Modal** (`Ctrl+Shift+M` / `Tools` → `Keyboard Macro History...`) to browse up to 10 recent macros with operation previews and replay via `↑`/`↓` + `Enter` or `1`–`9`.
   - **`VZ.DEF` Export to Clipboard (`Ctrl+Shift+E` / `E` in History Modal)**: Serializes any recorded macro into a ready-to-paste `VZ.DEF` `* M` definition (using VZ commands `#<`/`#>`/`#m`/`#h`/`#g`/`#88`–`#91` and `$`-escaped string literals) that `MacroVm` can directly parse and execute, and copies it to the clipboard.
   - **Select All Shortcut (`Ctrl+Shift+A`)**: Selects the entire active buffer without hijacking VZ's `Ctrl+A` word-left binding; shown in the `Edit` menu and fully recordable/replayable inside keyboard macros (`#^ #b #_` in `VZ.DEF`).
+- **One-Stroke Close File Shortcut (`Ctrl+F4`) & `File` Menu Entry (v0.8.1)**  
+  Close the active file/buffer in a single stroke with `Ctrl+F4` (in both Editor and 2-Pane Filer modes, preserving `Ctrl+W`/`Ctrl+Shift+W` buffer switching and `F4` line-start/copy) or directly from `File` → `Close File` (`ファイルを閉じる`). Reuses the unsaved-changes confirmation modal, resets the last remaining buffer to a fresh empty `[無題]` buffer without quitting the app, and is excluded from keyboard macro recording.
 
 ---
 
@@ -122,7 +124,7 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom font size in / out / reset |
 | `Ctrl+K` → `D` / `F10` | Save / Save As dialog |
 | `Ctrl+Q` → `P` | Open Print dialog (Source Code / Markdown formatted print) |
-| `Ctrl+Q` → `C` / `Ctrl+K` → `Q` | Close current buffer tab (unsaved confirmation; last tab resets to empty) |
+| `Ctrl+F4` / `Ctrl+Q` → `C` / `Ctrl+K` → `Q` | Close file / current buffer (also via `File` → `Close File`; unsaved confirmation, last buffer resets to empty `[無題]`) |
 | `Ctrl+Q` → `Q` | Quit application (or hide window in TSR resident mode) |
 | `Ctrl+Q` → `X` | Full quit application (with unsaved confirmation even in TSR mode) |
 | `ESC` / `F9` | Switch to 2-Pane Filer (closes search bar / cancels `^Q-` first) |
@@ -146,7 +148,7 @@ There are already excellent terminal-based (TUI) VZ Editor clones for Linux, suc
 | `F8` | Cycle sort order (Name / Date / Size / Ext) |
 | `ESC` / `F9` | Return to Editor |
 | `Ctrl+Q` → `P` | Open Print dialog |
-| `Ctrl+Q` → `C` | Close current buffer tab |
+| `Ctrl+F4` / `Ctrl+Q` → `C` | Close file / current buffer (unsaved confirmation) |
 | `Ctrl+Q` → `Q` | Quit application (or hide window in TSR resident mode) |
 | `Ctrl+Q` → `X` / `F10` | Full quit LZ Editor (with unsaved confirmation) |
 
@@ -300,7 +302,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 
 ## Roadmap / TODO
 
-### Completed (up to v0.8.0)
+### Completed (up to v0.8.1)
 
 - [x] **v0.1.0**: Core VZ Editor GUI, Japanese font auto-loading, Fcitx5 inline IME, VZ diamond cursor & editing keybindings, Save/Open
 - [x] **v0.1.1**: Instant `ESC` 2-pane VZ Filer (copy/move/delete/rename/mkdir/mark/sort), `Ctrl+W` multi-buffer switching, `.deb` / `.rpm` packaging
@@ -316,6 +318,7 @@ Behavior of the TSR resident system tray icon (`lz -z` / `--daemon`, StatusNotif
 - [x] **v0.6.1**: Full `VZ.DEF` `* C` / `* F` / `* O` integration (command labels, 10-split VZ function key guide bar with `Shift` switching, initial option sync), app-layer macro commands & `&g`/`&a` interactive prompts, automatic loading of `~/.config/lz-editor/VZ.DEF` & `config.toml` `def_files`, and Shift-JIS (CP932) load/edit/save roundtrip
 - [x] **v0.7.0**: Compact multi-buffer tab bar (bold `*` dirty indicators, active tab `×` close button with unsaved guard, direct click switching, auto-hidden for 1 buffer), `Ctrl+Tab` MRU previous-buffer toggle, `Ctrl+B` Buffer List modal (`↑`/`↓` + `Enter` / `1`–`9` jump with dirty & encoding columns), real-time `current / total` search match counter in both search bar & status bar, and automatic Replace-in-Selection when opening Replace with an active selection
 - [x] **v0.8.0**: Keyboard macro recording (`Ctrl+Shift+R` with status bar **`● REC`** indicator, IME & selection support, modal/buffer-switch/macro-command safety guards, and 0-op empty-recording protection), one-shot playback (`Ctrl+Shift+P`), 10-entry Macro History modal (`Ctrl+Shift+M` with `↑`/`↓`+`Enter`/`1`–`9` replay and live preview), `VZ.DEF` `* M` clipboard export (`Ctrl+Shift+E` / `E` in modal, directly parseable & executable by `MacroVm`), and VZ-safe Select All shortcut (`Ctrl+Shift+A`, preserving `Ctrl+A` word-left and recordable in macros)
+- [x] **v0.8.1**: Direct **Close File** (`ファイルを閉じる`) entry in the `File` menu and 1-stroke `Ctrl+F4` shortcut (in Editor & Filer modes, preserving `Ctrl+W`/`Ctrl+Shift+W` and `F4`), reusing the unsaved confirmation guard, resetting the last buffer to an empty `[無題]` buffer without quitting, and excluding buffer-close operations from keyboard macro recording
 
 ### Planned
 
