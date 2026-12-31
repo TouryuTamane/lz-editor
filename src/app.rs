@@ -3036,7 +3036,7 @@ impl LzEditorApp {
                 },
                 MenuEntry::Item {
                     label: Cow::Borrowed("上書き保存"),
-                    shortcut: "^K^D / F10",
+                    shortcut: "Ctrl+Shift+S / F10",
                     action: MenuAction::SaveFile,
                     enabled: true,
                 },
@@ -4225,8 +4225,12 @@ impl LzEditorApp {
                                 }
                                 true
                             }
+                            // Save File: Ctrl+Shift+S / Cursor Left: Ctrl+S (VZ binding preserved)
+                            // Excluded from keyboard macro recording (trigger_save does not call record_kbd_op).
                             Key::S => {
-                                if !in_md_view {
+                                if modifiers.shift {
+                                    self.trigger_save();
+                                } else if !in_md_view {
                                     self.move_cursor_left_ex(false, false);
                                 }
                                 true
@@ -8245,7 +8249,7 @@ impl LzEditorApp {
                         ("Ctrl+Shift+E", "直前のキーボードマクロを VZ.DEF 形式でクリップボードへコピー"),
                         ("Ctrl+P / Ctrl+K → V / Alt+P", "Markdown 編集 / ビュー（プレビュー）切替"),
                         ("Ctrl++ / Ctrl+- / Ctrl+0", "フォントサイズ拡大 / 縮小 / リセット"),
-                        ("Ctrl+K → D / F10", "上書き保存 / 保存ダイアログ"),
+                        ("Ctrl+Shift+S / Ctrl+K → D / F10", "上書き保存 / 名前を付けて保存（Ctrl+S は左移動を維持）"),
                         ("Ctrl+Q → P", "印刷モード選択 (ソースコード印刷 / Markdown 整形印刷)"),
                         ("Ctrl+F4 / Ctrl+Q → C / Ctrl+K → Q", "ファイルを閉じる（現在のバッファを1枚閉じる / 未保存時は確認）"),
                         ("Ctrl+Q → Q", "アプリ終了 (常駐モードON時はウィンドウ非表示で待機)"),
@@ -16298,6 +16302,99 @@ Ta8 Dl- Dc+ Dt- De+ Ei+ RO-
             app.kbd_macro.latest().unwrap().ops,
             vec![KbdMacroOp::InsertText("KEEP".to_string())]
         );
+    }
+
+    #[test]
+    fn test_v081_ctrl_shift_s_save_preserves_ctrl_s_and_macro_guard() {
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let send_key = |app: &mut LzEditorApp, key: Key, modifiers: egui::Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: screen,
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.handle_events(ctx);
+                },
+            );
+        };
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        let mut app = make_test_app();
+
+        // 1. File menu SaveFile entry displays Ctrl+Shift+S shortcut
+        let file_entries = app.build_menu_entries(TopMenu::File);
+        assert!(file_entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Item {
+                label,
+                shortcut,
+                action: MenuAction::SaveFile,
+                enabled: true,
+            } if label == "上書き保存" && shortcut.contains("Ctrl+Shift+S")
+        )));
+
+        // Set up a named temp file
+        let tmp_path = std::env::temp_dir().join(format!(
+            "lz_test_ctrl_shift_s_{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+        app.buffers[0].buffer = TextBuffer::new();
+        app.buffers[0].buffer.file_path = Some(tmp_path.clone());
+        app.cur_buf_mut().insert_text("abcd");
+        assert!(app.cur_buf().dirty);
+        assert_eq!(app.cur_buf().cursor_col, 4);
+
+        // 2. Ctrl+S still moves cursor left without saving
+        send_key(&mut app, Key::S, ctrl_only);
+        assert_eq!(app.cur_buf().cursor_col, 3);
+        assert!(app.cur_buf().dirty);
+        assert!(!tmp_path.exists());
+
+        // 3. Ctrl+Shift+S saves existing file in-place and clears dirty flag
+        send_key(&mut app, Key::S, ctrl_shift);
+        assert!(!app.cur_buf().dirty);
+        assert_eq!(app.cur_buf().cursor_col, 3);
+        assert_eq!(fs::read_to_string(&tmp_path).unwrap(), "abcd");
+
+        // 4. During keyboard macro recording, Ctrl+Shift+S is excluded from recording,
+        //    whereas Ctrl+S is still recorded as MoveLeft
+        app.cur_buf_mut().insert_text("!");
+        assert!(app.cur_buf().dirty);
+        app.toggle_kbd_macro_recording();
+        assert!(app.kbd_macro.is_recording());
+
+        send_key(&mut app, Key::S, ctrl_shift);
+        assert!(!app.cur_buf().dirty);
+        assert_eq!(fs::read_to_string(&tmp_path).unwrap(), "abc!d");
+        assert_eq!(app.kbd_macro.current_op_count(), 0);
+
+        send_key(&mut app, Key::S, ctrl_only);
+        assert_eq!(app.kbd_macro.current_op_count(), 1);
+        app.toggle_kbd_macro_recording();
+        assert_eq!(
+            app.kbd_macro.latest().unwrap().ops,
+            vec![KbdMacroOp::MoveLeft { extend: false }]
+        );
+
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
